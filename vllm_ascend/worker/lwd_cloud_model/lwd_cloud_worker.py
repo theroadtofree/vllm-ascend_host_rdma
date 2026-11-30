@@ -148,7 +148,15 @@ class LwdCloudWorker(LwdWorkerBase):
         """Create endpoint host staging with fixed limits."""
         self._early_recv_max_inflight = _LWD_EARLY_RECV_MAX_INFLIGHT
         max_numel = self._lwd_up_layout.numel(self.vllm_config.scheduler_config.max_num_batched_tokens)
-        self._lwd_stager = LwdHostStager(device=str(self.device), slots=_LWD_HOST_STAGE_SLOTS, max_numel=max_numel)
+        # Host landing (hardwired): the UP frame lands straight in the
+        # per-request pinned buffers (ucx_io's copy pool), so the stager
+        # lends only slot permits -- no device slot buffers.
+        self._lwd_stager = LwdHostStager(
+            device=str(self.device),
+            slots=_LWD_HOST_STAGE_SLOTS,
+            max_numel=max_numel,
+            device_slots=False,
+        )
 
     def load_model(self) -> None:
         """Log the real layer split after loading: layer count / first-last
