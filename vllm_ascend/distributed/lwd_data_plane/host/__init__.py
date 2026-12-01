@@ -12,7 +12,10 @@ pure Python ctypes over libucp), and this package assembles it for NPU:
     ``LwdTransferQueue`` implementation the data-plane factory selects
     for host comm;
   * ``ucx_io`` / ``ucx_block_policy`` — UCX-specific internals (link IO
-    + D2H/H2D orchestration, block auto-sizing).
+    + D2H/H2D orchestration, block auto-sizing);
+  * ``host_direct`` — the ``LWD_UCX_HOST_DIRECT_STAGE`` rollout switch
+    for staged receives (wire bytes -> pinned request buffers, no NPU
+    bounce).
 """
 
 from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels import (

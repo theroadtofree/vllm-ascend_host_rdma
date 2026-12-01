@@ -60,6 +60,10 @@ host_stage = load_module(
     ROOT / "vllm_ascend/worker/lwd_cloud_model/lwd_host_stage.py",
     {"vllm": fake_vllm, "vllm.lwd_logger": fake_logger_module},
 )
+host_direct = load_module(
+    "lwd_host_direct_for_cloud_early_recv_test",
+    ROOT / "vllm_ascend/distributed/lwd_data_plane/host/host_direct.py",
+)
 # The layout is pure geometry here; its torch-backed pack/unpack is covered
 # where a real tensor is available.
 fake_hf_config_module = types.ModuleType("vllm.transformers_utils.config")
@@ -121,6 +125,7 @@ def load_worker_methods():
         "LwdRecvHintFields": pre_recv.LwdRecvHintFields,
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
+        "lwd_ucx_host_direct_recv": host_direct.lwd_ucx_host_direct_recv,
         "lwd_logger": fake_logger_module.lwd_logger,
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
@@ -421,7 +426,13 @@ def test_duplicate_hints_do_not_submit_or_reappear_after_delivery(worker) -> Non
     assert len(worker._data_plane.requests) == 1
 
 
-def test_busy_slot_keeps_hint_queued_until_delivery(worker) -> None:
+def test_busy_slot_keeps_hint_queued_until_delivery(
+    worker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Legacy path: the single device slot gates concurrency (the
+    # host-direct default has no slots, so pin the device path here).
+    monkeypatch.setenv("LWD_UCX_HOST_DIRECT_STAGE", "0")
     worker._lwd_stager = host_stage.LwdHostStager(
         device="cpu",
         slots=1,
@@ -436,6 +447,29 @@ def test_busy_slot_keeps_hint_queued_until_delivery(worker) -> None:
 
     worker._report_irecv_completions()
     assert len(worker._data_plane.requests) == 2
+    assert not worker._early_recv_pending
+
+
+def test_host_direct_submit_needs_no_device_slot(
+    worker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host-direct staged receives: no NPU slot, every submit goes through."""
+    monkeypatch.setenv("LWD_UCX_HOST_DIRECT_STAGE", "1")
+    worker._lwd_stager = host_stage.LwdHostStager(
+        device="cpu",
+        slots=1,
+        empty_factory=FakeBuffer,
+        device_factory=FakeBuffer,
+    )
+    start_early_irecv(worker, make_hint(0, ["a"], [2], [0], [4]))
+    start_early_irecv(worker, make_hint(1, ["b"], [1], [0], [2]))
+
+    # slots=1 would hold the second hint back on the legacy path; the
+    # host-direct path owns no slots, so both receives are in flight
+    assert len(worker._data_plane.requests) == 2
+    assert all(request.recv_buffer is None for request in worker._data_plane.requests)
+    assert worker._lwd_stager.busy_slots() == []
     assert not worker._early_recv_pending
 
 

@@ -29,6 +29,9 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 # ops must initialize before the model_runner chain, otherwise device_op
 # and the ops package circularly import (mirrors worker.py's import order)
 import vllm_ascend.ops  # noqa: F401
+from vllm_ascend.distributed.lwd_data_plane.host.host_direct import (
+    lwd_ucx_host_direct_recv,
+)
 from vllm_ascend.distributed.lwd_data_plane.lwd_data_plane import lwd_get_data_plane
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_future import LwdTransferFuture
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import (
@@ -428,12 +431,21 @@ class LwdCloudWorker(LwdWorkerBase):
         self._early_recv_pump()
 
     def _lwd_submit_early_recv(self, fields: LwdRecvHintFields) -> LwdTransferFuture:
-        """Plan host destinations, allocate a device slot, and submit one receive."""
+        """Plan host destinations, take a device slot (legacy path only), and submit."""
         stager = self._lwd_stager
         assert stager is not None
         numel = self._lwd_up_layout.numel(fields.num_tokens)
         stage_key = (fields.connection, fields.seqno)
-        recv_buffer, _slot = stager.allocate(stage_key, numel)
+        if lwd_ucx_host_direct_recv():
+            # Host-direct staged receive: no NPU landing slot, so no slot
+            # allocation (and no SlotBusy head-of-line blocking). The
+            # queue passes recv_buffer=None and the IO's scatter thread
+            # moves the wire bytes into the pinned request buffers
+            # (see host_direct.py); backpressure stays with the
+            # in-flight futures cap and the wire-side block pool.
+            recv_buffer = None
+        else:
+            recv_buffer, _slot = stager.allocate(stage_key, numel)
         segments = stager.plan_recv_segments(
             seqno=stage_key,
             numel=numel,

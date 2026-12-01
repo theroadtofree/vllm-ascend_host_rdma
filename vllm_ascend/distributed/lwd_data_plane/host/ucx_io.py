@@ -19,7 +19,12 @@ Layering and responsibilities:
   * recv: ``ch.recv(tag, cb)`` callback (library IO thread) submits an async
     H2D + descramble and records an NPU event, then ``future._bind``; with
     stage_segments it further D2H-copies per segment into each request's pinned
-    buffer and records staged_event.
+    buffer and records staged_event.  That device bounce is the legacy path:
+    with ``LWD_UCX_HOST_DIRECT_STAGE`` (default on, see host_direct.py) the
+    callback instead hands the wire bytes to a scatter thread which memcpys
+    each stage_segment straight into its pinned request buffer and descrambles
+    on the CPU, completing the future with a host event -- no NPU slot, no
+    H2D/D2H legs, only the scheduler's pinned -> NPU copy remains.
   * aux: packed contiguously (payload then aux) into ONE message; the receiver
     splits it back into two H2D copies sized by the buffers the control plane
     already knows.
@@ -53,6 +58,9 @@ from vllm.v1.lwd_comm.data_comm.ucx_channel import (
 )
 from vllm.v1.lwd_comm.data_comm.ucx_port import LwdUcxTransportPort, open_transport
 
+from vllm_ascend.distributed.lwd_data_plane.host.host_direct import (
+    lwd_ucx_host_direct_recv,
+)
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import LwdChannelType
 
 # Blocks per channel: absorbs the early frames and provides send backpressure.
@@ -154,6 +162,20 @@ class LwdNpuUcxChannelIo:
         if config.op == "send":
             self._send_thread = threading.Thread(target=self._sender_loop, name=f"lwd-ucx-send-{self.tag}", daemon=True)
             self._send_thread.start()
+        # Host-direct staged receives: the recv callback hands the wire
+        # bytes to a scatter thread (one per recv IO, mirroring the send
+        # direction's sender thread) instead of bouncing them through an
+        # NPU receive slot. See host_direct.py for the path and its switch.
+        self._scatter_q: queue.Queue[tuple | None] | None = None
+        self._scatter_thread: threading.Thread | None = None
+        if config.op == "recv" and lwd_ucx_host_direct_recv():
+            self._scatter_q = queue.Queue()
+            self._scatter_thread = threading.Thread(
+                target=self._scatter_loop,
+                name=f"lwd-ucx-stage-{self.tag}",
+                daemon=True,
+            )
+            self._scatter_thread.start()
         # skip arming (only meaningful on the recv side)
         self._skip_armed: set[int] = set()
         self._skip_lock = threading.Lock()
@@ -167,6 +189,7 @@ class LwdNpuUcxChannelIo:
         self._tr_d2h = True
         self._tr_submit_recv = True
         self._tr_recv_done = True
+        self._tr_host_stage = True
 
     # ------------------------------------------------------------------ #
     # Queue call surface                                                  #
@@ -235,6 +258,20 @@ class LwdNpuUcxChannelIo:
         post_h2d: Any = None,
     ) -> None:
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
+        if buffer is None:
+            # buffer=None is the host-direct staged path's marker (the queue
+            # skips the NPU allocation); reject every other None-buffer call.
+            if req.stage_segments is None:
+                raise RuntimeError(
+                    f"{self.tag} seqno={seqno}: recv without a device buffer "
+                    "or stage_segments"
+                )
+            if self._scatter_q is None:
+                raise RuntimeError(
+                    f"{self.tag} seqno={seqno}: host-direct staged recv has no "
+                    "scatter thread (this IO was built with "
+                    "LWD_UCX_HOST_DIRECT_STAGE=0)"
+                )
         if self._tr_submit_recv:
             self._tr_submit_recv = False
             lwd_logger.info(
@@ -242,8 +279,8 @@ class LwdNpuUcxChannelIo:
                 self.tag,
                 seqno,
                 tag,
-                buffer.numel(),  # symbolic-meta-ok: log-only size, not a meta shape
-                aux_buffer.numel() if aux_buffer is not None else 0,  # symbolic-meta-ok: log-only size
+                buffer.numel() if buffer is not None else req.num_elements,  # symbolic-meta-ok: log-only size
+                aux_buffer.numel() if aux_buffer is not None else req.aux_num_elements,  # symbolic-meta-ok: log-only size
                 req.stage_segments is not None,
             )
         self._ch.recv(tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d))
@@ -274,6 +311,9 @@ class LwdNpuUcxChannelIo:
         if self._send_thread is not None:
             self._sq.put(None)
             self._send_thread.join(timeout=timeout)
+        if self._scatter_thread is not None:
+            self._scatter_q.put(None)
+            self._scatter_thread.join(timeout=timeout)
         self._ch.close(timeout=timeout)
         with self._skip_lock:
             self._skip_armed.clear()
@@ -388,6 +428,13 @@ class LwdNpuUcxChannelIo:
                 return
             data = op.data
             try:
+                if buffer is None:
+                    # Host-direct staged receive (LWD_UCX_HOST_DIRECT_STAGE):
+                    # no NPU landing slot -- validate, bind the pending host
+                    # event and enqueue for the scatter thread, which does
+                    # the memcpys and the CPU descramble off this IO thread.
+                    self._host_stage(op, data, req, post_h2d, future)
+                    return
                 payload_len = self._nbytes(buffer)
                 aux_len = self._nbytes(aux_buffer) if aux_buffer is not None else 0
                 if payload_len + aux_len != len(data):
@@ -448,3 +495,103 @@ class LwdNpuUcxChannelIo:
             staged_event = torch.npu.Event()
             staged_event.record()
         return staged_event
+
+    # ------------------------------------------------------------------ #
+    # Host-direct staged recv: wire bytes -> pinned request buffers      #
+    # ------------------------------------------------------------------ #
+    def _host_stage(
+        self,
+        op: Any,
+        data: Any,
+        req: Any,
+        post_h2d: Any,
+        future: Any,
+    ) -> None:
+        """Hand one host-direct staged receive to the scatter thread.
+
+        Runs on the library IO thread, so it only validates, binds the
+        (still pending) host event and enqueues -- the memcpys and the CPU
+        descramble belong to the scatter thread.  Bind before the scatter
+        runs: the handle must be in place before the event is set (same
+        ordering rule as the send path's bind-before-send).  The aux frame
+        has no cloud consumer on this path (the model runner reads the
+        tails from the pinned buffers), so it is validated but not copied.
+        """
+        payload_len = req.num_elements * 2  # staged UP frames are bf16
+        if req.aux_num_elements:
+            aux_dtype = req.aux_dtype or torch.int64
+            aux_len = req.aux_num_elements * aux_dtype.element_size()
+        else:
+            aux_len = 0
+        if payload_len + aux_len != len(data):
+            err = ConnectionError(
+                f"payload size mismatch on {self.tag}: got {len(data)}B expect {payload_len}+{aux_len}"
+            )
+            future._finalize(error=err)
+            self._ch.fail(err)
+            return
+        if req.stage_segments is None:  # defensive: submit_recv gates this
+            future._finalize(
+                error=RuntimeError(f"{self.tag}: host-direct recv without stage_segments")
+            )
+            return
+        event = LwdHostDoneEvent()
+        future._bind(
+            handles=[],
+            done_event=event,
+            tensor=None,
+            keepalive=(data,),
+        )
+        # daemon mode: the shm recv block may only return to the daemon
+        # after the scatter has read it -- register the still-pending host
+        # event so the port reaper polls it instead of the 1s fallback.
+        recycle = getattr(op, "mark_recycle", None)
+        if recycle is not None:
+            recycle(event)
+        if self._tr_host_stage:
+            self._tr_host_stage = False
+            lwd_logger.info(
+                "[ucx-trace] %s HOST_STAGE seqno=%s bytes=%dB segs=%d (wire->pinned direct)",
+                self.tag,
+                req.seqno,
+                len(data),
+                len(req.stage_segments),
+            )
+        self._scatter_q.put((data, req, post_h2d, event, future))
+
+    def _scatter_loop(self) -> None:
+        while True:
+            task = self._scatter_q.get()
+            if task is None:
+                break
+            data, req, post_h2d, event, future = task
+            try:
+                self._do_host_stage(data, req, post_h2d)
+                event.set()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "[ucx-trace] %s HOST_STAGE_FAILED seqno=%s err=%r",
+                    self.tag,
+                    req.seqno,
+                    exc,
+                )
+                with contextlib.suppress(Exception):
+                    future._finalize(error=exc)
+
+    def _do_host_stage(self, data: Any, req: Any, post_h2d: Any) -> None:
+        """Scatter the wire bytes into the pinned request buffers (CPU).
+
+        Segment order is FIFO on this one thread, matching the legacy
+        path's single copy stream; ``post_h2d`` descrambles each landed
+        slice on the CPU -- the transform is a position-independent 16-bit
+        XOR, so applying it per slice equals the frame-wide device
+        descramble it replaces.  Frame elements are bf16 and the pinned
+        destinations are bf16 by construction (LwdHostStager's
+        _make_host_buffer).
+        """
+        mv = memoryview(data)
+        for dst, src_off, n in req.stage_segments:
+            src = torch.frombuffer(mv[src_off * 2 : (src_off + n) * 2], dtype=dst.dtype)
+            dst.copy_(src, non_blocking=False)
+            if post_h2d is not None:
+                post_h2d(dst, req)

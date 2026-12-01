@@ -18,7 +18,12 @@ Recv path: the buffer allocation/validation contract matches the HCCL
 queue exactly (exact-size device buffer or the caller's recv_buffer,
 aux only on UP); the posted recv's IO-thread callback submits H2D +
 descramble onto the channel stream, records the NPU event and binds the
-future — so ``done()``/``wait()`` semantics are identical to HCCL.
+future — so ``done()``/``wait()`` semantics are identical to HCCL.  With
+``LWD_UCX_HOST_DIRECT_STAGE`` (default on, see host_direct.py) a staged
+request (``stage_segments``) skips the NPU allocation instead: the queue
+passes ``buffer=None`` and the IO's scatter thread lands the wire bytes
+directly in the pinned request buffers, completing the future with a
+host event.
 """
 
 from __future__ import annotations
@@ -28,6 +33,9 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.distributed.lwd_data_plane.host.host_direct import (
+    lwd_ucx_host_direct_recv,
+)
 from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels import (
     lwd_get_host_io,
 )
@@ -139,30 +147,40 @@ class LwdHostTransferQueue(LwdTransferQueue):
     ) -> LwdTransferFuture:
         # Exact-size buffer, same contract as the HCCL queue (the sender's
         # frame length must match; the IO callback validates on arrival).
-        buffer = req.recv_buffer
-        if buffer is None:
-            buffer = torch.empty(req.num_elements, dtype=torch.bfloat16, device="npu")
-        else:
-            buffer_elements = buffer.numel()  # symbolic-meta-ok: buffer size check, not a meta shape
-            if buffer_elements != req.num_elements:
-                raise RuntimeError(
-                    f"recv_buffer numel {buffer_elements} != requested "
-                    f"num_elements {req.num_elements} on channel "
-                    f"{self.channel_type.value} seqno={req.seqno}"
-                )
         self._validate_stage_segments(req)
-        aux_buffer = None
-        if req.aux_num_elements > 0:
-            if self.channel_type is not LwdChannelType.UP:
-                raise RuntimeError("aux payload is only supported on the UP channel")
-            aux_buffer = torch.empty(
-                req.aux_num_elements,
-                dtype=req.aux_dtype or torch.int64,
-                device="npu",
-            )
+        if req.aux_num_elements > 0 and self.channel_type is not LwdChannelType.UP:
+            raise RuntimeError("aux payload is only supported on the UP channel")
+        if req.stage_segments is not None and lwd_ucx_host_direct_recv():
+            # Host-direct staged receive: no NPU landing slot -- buffer=None
+            # is the marker the IO's recv callback branches on, and the
+            # scatter thread moves the wire bytes into the pinned request
+            # buffers (see host_direct.py). The frame-size contract stays:
+            # the IO callback validates payload+aux bytes on arrival.
+            buffer = None
+            aux_buffer = None
+        else:
+            buffer = req.recv_buffer
+            if buffer is None:
+                buffer = torch.empty(req.num_elements, dtype=torch.bfloat16, device="npu")
+            else:
+                buffer_elements = buffer.numel()  # symbolic-meta-ok: buffer size check, not a meta shape
+                if buffer_elements != req.num_elements:
+                    raise RuntimeError(
+                        f"recv_buffer numel {buffer_elements} != requested "
+                        f"num_elements {req.num_elements} on channel "
+                        f"{self.channel_type.value} seqno={req.seqno}"
+                    )
+            aux_buffer = None
+            if req.aux_num_elements > 0:
+                aux_buffer = torch.empty(
+                    req.aux_num_elements,
+                    dtype=req.aux_dtype or torch.int64,
+                    device="npu",
+                )
         # Descramble runs on the channel stream after H2D and before the
         # completion event is recorded — the same point the HCCL queue
-        # applies it.
+        # applies it. On the host-direct path the same closure descrambles
+        # each landed pinned slice on the CPU (position-independent XOR).
         seed = lwd_scramble_seed_for(req)
         post_h2d = None
         if seed is not None:
