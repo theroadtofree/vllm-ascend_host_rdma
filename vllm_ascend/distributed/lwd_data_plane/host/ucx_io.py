@@ -29,8 +29,9 @@ Layering and responsibilities:
   * skip: aborted seqnos get a pre-armed discard recv; peer-restart resets
     the baseline lazily (the first arriving seqno of the new stream wins).
 
-Deployment: both peers must use the same transport; UCX 1.22 + pinned TLS. The
-RMA-put large-frame path stays off (LwdUcxConfig.put_thresh default 0). Block
+Deployment: both peers must use the same transport; UCX 1.22 + pinned TLS.
+All data frames ride the RMA-put path (frames above the rc_verbs AM bound
+~8.2K are put-only; a single hidden-state frame already exceeds it). Block
 capacity is per direction and comes from the topology
 (``deployment.data_plane_host.up_buffer_size`` / ``down_buffer_size``):
 identical on both peers and verified per link at handshake.
