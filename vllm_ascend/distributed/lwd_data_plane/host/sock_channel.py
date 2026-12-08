@@ -1,0 +1,760 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+"""LWD plain-TCP wire transport (the "sock" backend of the host data plane).
+
+Standalone sibling of the UCX UHC1 family: same link model (one TCP socket
+per (connection, channel, op) direction -- the edge connects out, the cloud
+serves), the same 4-block pool as in-flight cap / backpressure, the same
+handshake identity check and the same peer-restart (session fingerprint) /
+reconnect semantics. It imports nothing from libucp or from
+vllm.v1.lwd_comm.data_comm; the two backends are selected per deployment
+(env LWD_HOST_TRANSPORT, wired in lwd_host_channels._build_connection_ios)
+and cannot interoperate (different handshake magic), so both peers must
+agree.
+
+Wire format (SK1, self-describing frames -- TCP is a pure byte stream, so
+the length that UCP carried in its completion event has to travel on the
+wire):
+
+  handshake  "!4sBBIQQ"  magic "SK1\\0", version, rsvd, session, token,
+                          block_bytes -- sent by BOTH sides; token and
+                          block_bytes must match (startup check, the same
+                          role as UHC1's max_msg check)
+  frame      "!4sIQQ"     magic "SKF1", hdrlen(=24), tag(u64), length(u64),
+                          then exactly `length` payload bytes
+
+Differences vs UCX that are TCP-inherent (design, not bugs):
+  * send completes when the KERNEL has accepted the bytes (sendall
+    returned), not when the peer has landed them -- rndv-grade delivery
+    confirmation does not exist on TCP; peer liveness rides on TCP
+    keepalive (idle 5s, matching the UCX_KEEPALIVE_INTERVAL=5 deployment);
+  * a discard receive must still CONSUME the frame's bytes (a byte stream
+    cannot be skipped) -- one fixed scratch buffer drains them;
+  * early frames are parked as whole blocks (zero-copy) and are bounded by
+    the pool itself instead of a separate early_max counter;
+  * a landed block is held until the consumer's H2D completes (reap hook),
+    which removes UHC1's bytes() relay copy entirely.
+
+Threading model per channel: the io layer's sender thread calls send()
+synchronously (backpressure = the socket send buffer + the staging pool);
+one recv thread per adopted link drives deliveries; a supervisor thread
+(connect side) rebuilds broken links; the serve side relies on the shared
+SockListener accept loop. The cloud's listener is shared per bound
+(addr, port) with per-channel refcounting, mirroring _ensure_cloud_listener's
+one-port-per-cloud-DP sharing.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable
+
+# --------------------------------------------------------------------- #
+# Wire constants                                                        #
+# --------------------------------------------------------------------- #
+_HS_MAGIC = b"SK1\0"
+_HS_VERSION = 1
+_HS_FMT = "!4sBBIQQ"  # magic, ver, rsvd, session, token, block_bytes
+_HS_SIZE = struct.calcsize(_HS_FMT)
+
+_FR_MAGIC = b"SKF1"
+_FR_FMT = "!4sIQQ"  # magic, hdrlen, tag, length
+_FR_HDR = struct.Struct(_FR_FMT)
+_FR_HDR_SIZE = _FR_HDR.size  # 24
+
+# A frame larger than the negotiated block is a protocol violation: fail
+# the link instead of trying to land it (the peer's submit-side fast-fail
+# should have caught it already; this is the backstop).
+_DEFAULT_N_BLOCKS = 4
+_HS_TIMEOUT_S = 600.0
+_RECONNECT_BACKOFF_S = 0.2
+_RECONNECT_BACKOFF_MAX_S = 2.0
+_ACQUIRE_POLL_S = 0.05
+_DRAIN_CHUNK = 1 << 20  # discard-scratch granularity (1 MiB is plenty)
+
+_TCP_KEEPIDLE = getattr(socket, "TCP_KEEPIDLE", None)
+_TCP_KEEPINTVL = getattr(socket, "TCP_KEEPINTVL", None)
+_TCP_KEEPCNT = getattr(socket, "TCP_KEEPCNT", None)
+_IP_TOS = getattr(socket, "IP_TOS", None)
+
+
+@dataclass
+class SockConfig:
+    """Transport settings of one sock channel (mirrors the UCX fields the
+    wire actually consumes; block capacity comes from the topology and must
+    be identical on both peers)."""
+
+    block_mb: int
+    n_blocks: int = _DEFAULT_N_BLOCKS
+    token: int = 0
+    hs_timeout_s: float = _HS_TIMEOUT_S
+    traffic_class: int | None = None
+
+
+def _pack_hs(session: int, token: int, block_bytes: int) -> bytes:
+    return struct.pack(
+        _HS_FMT, _HS_MAGIC, _HS_VERSION, 0, session, token, block_bytes
+    )
+
+
+def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
+    """Socket options applied to every data socket (connect and accepted).
+
+    TCP_NODELAY mirrors the UCX tcp transport default (Nagle off: decode
+    frames are small and must not ride a coalescing window); keepalive
+    gives the dead-peer verdict (idle 5s) that UCP_ERR_HANDLING_MODE_PEER
+    provided on the UCX path.
+    """
+    try:
+        fd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        fd.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if _TCP_KEEPIDLE is not None:
+            fd.setsockopt(socket.IPPROTO_TCP, _TCP_KEEPIDLE, 5)
+        if _TCP_KEEPINTVL is not None:
+            fd.setsockopt(socket.IPPROTO_TCP, _TCP_KEEPINTVL, 5)
+        if _TCP_KEEPCNT is not None:
+            fd.setsockopt(socket.IPPROTO_TCP, _TCP_KEEPCNT, 3)
+    except OSError:
+        pass  # non-Linux stacks: the defaults are acceptable
+    if traffic_class is not None and _IP_TOS is not None:
+        try:
+            # DSCP rides the IP TOS field; RoCEv2's TC mapping is 6 bits << 2
+            fd.setsockopt(
+                socket.IPPROTO_IP, _IP_TOS, (int(traffic_class) << 2) & 0xFF
+            )
+        except OSError:
+            pass
+
+
+def _recv_exact(fd: socket.socket, n: int, *, what: str) -> bytearray:
+    """Read exactly n bytes; a short return means the peer closed."""
+    out = bytearray(n)
+    mv = memoryview(out)
+    got = 0
+    while got < n:
+        m = fd.recv_into(mv[got:], n - got)
+        if m == 0:
+            raise ConnectionError(f"peer closed during {what}")
+        got += m
+    return out
+
+
+def _recv_into_exact(fd: socket.socket, mv: memoryview, n: int) -> None:
+    got = 0
+    while got < n:
+        m = fd.recv_into(mv[got:], n - got)
+        if m == 0:
+            raise ConnectionError("peer closed mid-frame")
+        got += m
+
+
+# --------------------------------------------------------------------- #
+# Block pool (bytearray blocks, the same allocation class as the UCX     #
+# pool: D2H is a synchronous copy, so pinning buys nothing here)          #
+# --------------------------------------------------------------------- #
+class SockBlock:
+    __slots__ = ("buf", "index")
+
+    def __init__(self, index: int, block_bytes: int) -> None:
+        self.buf = bytearray(block_bytes)
+        self.index = index
+
+    def view(self, size: int) -> memoryview:
+        return memoryview(self.buf)[:size]
+
+
+class SockBlockPool:
+    """Single-size block pool; free turnover via a thread-safe queue.
+
+    Blocks are handed out by the transport (staging for send, landing for
+    recv) and returned either synchronously (send completion) or through
+    the io layer's reap hook once the consumer's H2D event completes. Pool
+    depth IS the in-flight cap: the recv thread blocks in acquire when all
+    blocks are busy, which propagates back to the sender through TCP flow
+    control.
+    """
+
+    def __init__(self, n_blocks: int, block_bytes: int) -> None:
+        self.block_bytes = block_bytes
+        self.blocks = [SockBlock(i, block_bytes) for i in range(n_blocks)]
+        self._free: queue.Queue[SockBlock] = queue.Queue()
+        for blk in self.blocks:
+            self._free.put(blk)
+
+    def qsize(self) -> int:
+        return self._free.qsize()
+
+    def get(self, timeout: float) -> SockBlock | None:
+        try:
+            return self._free.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def release(self, blk: SockBlock) -> None:
+        self._free.put(blk)
+
+
+# --------------------------------------------------------------------- #
+# Completion handle                                                     #
+# --------------------------------------------------------------------- #
+class SockFrameOp:
+    """One completed wire op handed to the io callbacks.
+
+    send: size is valid, frame is None. recv: frame is a memoryview of
+    exactly the landed bytes (into the pool block -- keep the reference
+    alive until the H2D has consumed it); error carries the link-class
+    failure for broken links and failed in-flight ops.
+    """
+
+    __slots__ = ("tag", "size", "frame", "block", "error")
+
+    def __init__(
+        self,
+        tag: int = 0,
+        size: int = 0,
+        frame: memoryview | None = None,
+        block: SockBlock | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.tag = tag
+        self.size = size
+        self.frame = frame
+        self.block = block
+        self.error = error
+
+
+# --------------------------------------------------------------------- #
+# Shared cloud listener (one per bound (host, port), refcounted)          #
+# --------------------------------------------------------------------- #
+class SockListener:
+    """Accept-loop listener shared by every channel serving one port.
+
+    The first 30 handshake bytes carry the token that routes the
+    connection to its channel (the same one-port-many-channels model as
+    LwdUcxListener). Unregistered tokens are rejected at once: the edge
+    reconnects, exactly like a stray UHC1 connect. The registry key is the
+    bound (host, port) -- equivalent to the (cloud_id, dp_idx) key upstream
+    because each cloud DP owns exactly one data port. The accept loop
+    starts on the first attach; a connection racing ahead of its channel's
+    registration just gets rejected and retried (the edge's supervisor
+    loop is the retry).
+    """
+
+    _REGISTRY: dict[tuple[str, int], "SockListener"] = {}
+    _REG_LOCK = threading.Lock()
+
+    def __init__(self, host: str, port: int) -> None:
+        self._host = host
+        self._port = port
+        self._routes: dict[int, "SockChannel"] = {}
+        self._refs = 0
+        self._srv: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._stopped = False
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(64)
+        self._srv = srv
+
+    @classmethod
+    def get(cls, host: str, port: int) -> "SockListener":
+        with cls._REG_LOCK:
+            listener = cls._REGISTRY.get((host, port))
+            if listener is None:
+                listener = cls(host, port)
+                cls._REGISTRY[(host, port)] = listener
+            return listener
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self._host, self._port)
+
+    def attach(self, token: int, channel: "SockChannel") -> None:
+        with self._REG_LOCK:
+            self._routes[token] = channel
+            self._refs += 1
+            if self._accept_thread is None:
+                self._accept_thread = threading.Thread(
+                    target=self._accept_loop,
+                    name=f"lwd-sock-accept-{self._port}",
+                    daemon=True,
+                )
+                self._accept_thread.start()
+
+    def detach(self) -> None:
+        with self._REG_LOCK:
+            self._refs -= 1
+            if self._refs > 0 or self._stopped:
+                return
+            self._stopped = True
+            SockListener._REGISTRY.pop(self.key, None)
+        srv, self._srv = self._srv, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self) -> None:
+        while not self._stopped:
+            srv = self._srv
+            if srv is None:
+                return
+            try:
+                fd, _addr = srv.accept()
+            except OSError:
+                if self._stopped:
+                    return
+                time.sleep(0.05)
+                continue
+            threading.Thread(
+                target=self._route,
+                args=(fd,),
+                name=f"lwd-sock-hs-{self._port}",
+                daemon=True,
+            ).start()
+
+    def _route(self, fd: socket.socket) -> None:
+        """Read the edge's handshake header and hand the socket to the
+        channel owning that token. The channel completes the handshake
+        (reply + validation) and adopts; this thread then exits."""
+        try:
+            fd.settimeout(_HS_TIMEOUT_S)
+            raw = _recv_exact(fd, _HS_SIZE, what="sock handshake")
+            magic, ver, _rsvd, session, token, block_bytes = struct.unpack(
+                _HS_FMT, bytes(raw)
+            )
+            if magic != _HS_MAGIC or ver != _HS_VERSION:
+                raise ConnectionError(f"bad sock handshake magic {magic!r}")
+            channel = self._routes.get(token)
+            if channel is None:
+                raise ConnectionError(f"unregistered sock token {token:#x}")
+            channel._serve_adopt(fd, session, block_bytes)
+        except Exception:
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------- #
+# Channel                                                               #
+# --------------------------------------------------------------------- #
+class SockChannel:
+    """One directed sock link: socket + block pool + recv thread.
+
+    Lifecycle (mirroring the UHC1 channel): connect/serve -> handshake ->
+    adopt -> recv thread owns deliveries -> link death fails every
+    in-flight op -> connect side rebuilds / serve side re-accepts. The
+    io layer's surface: send / recv / discard / acquire_block /
+    release_block / set_reap_hook / on_peer_restart / wait_ready / ready /
+    fail / close.
+    """
+
+    def __init__(self, cfg: SockConfig, name: str) -> None:
+        self._cfg = cfg
+        self._name = name
+        self._block_bytes = cfg.block_mb << 20
+        self._pool = SockBlockPool(cfg.n_blocks, self._block_bytes)
+        self._scratch = bytearray(_DRAIN_CHUNK)
+        self._session = int.from_bytes(os.urandom(8), "little") or 1
+        # link state (guarded by _lock)
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._gen = 0
+        self._ready_ev = threading.Event()
+        self._broken_ev = threading.Event()
+        self._stopped = False
+        self._fail_reason: Exception | None = None
+        self._peer_session = 0
+        self._last_adopted_session = 0
+        # delivery state (guarded by _lock)
+        self._waiters: dict[int, deque] = {}
+        self._parked: dict[int, list[tuple[SockBlock, int]]] = {}
+        self._skipped: set[int] = set()
+        # user hooks
+        self._restart_cbs: list[Callable[[], None]] = []
+        self._reap_hook: Callable[[], None] | None = None
+        # supervisor (connect side only)
+        self._auto_reconnect = True
+        self._sup_thread: threading.Thread | None = None
+        self._listener: SockListener | None = None
+        self._recv_threads: list[threading.Thread] = []
+
+    # -- construction / roles ----------------------------------------- #
+    def connect_start(self, host: str, port: int, auto_reconnect: bool = True) -> None:
+        """Connect side: a supervisor thread builds (and rebuilds) the
+        link; submissions before the first adopt fail fast after the io
+        layer's bounded reconnect-window wait."""
+        self._auto_reconnect = auto_reconnect
+        self._sup_thread = threading.Thread(
+            target=self._supervise,
+            args=(host, port),
+            name=f"lwd-sock-sup-{self._name}",
+            daemon=True,
+        )
+        self._sup_thread.start()
+
+    def serve_start(self, host: str, port: int) -> None:
+        """Serve side: attach to the shared listener; each accepted token
+        match adopts a fresh link."""
+        listener = SockListener.get(host, port)
+        listener.attach(self._cfg.token, self)
+        self._listener = listener
+
+    def _supervise(self, host: str, port: int) -> None:
+        backoff = _RECONNECT_BACKOFF_S
+        while not self._stopped:
+            fd = None
+            try:
+                fd = socket.create_connection(
+                    (host, port), timeout=self._cfg.hs_timeout_s
+                )
+                _sock_tune(fd, self._cfg.traffic_class)
+                fd.sendall(_pack_hs(self._session, self._cfg.token, self._block_bytes))
+                fd.settimeout(self._cfg.hs_timeout_s)
+                raw = _recv_exact(fd, _HS_SIZE, what="sock handshake")
+                magic, ver, _rsvd, session, token, block_bytes = struct.unpack(
+                    _HS_FMT, bytes(raw)
+                )
+                if magic != _HS_MAGIC or ver != _HS_VERSION:
+                    raise ConnectionError(f"bad sock handshake magic {magic!r}")
+                if token != self._cfg.token:
+                    raise ConnectionError(
+                        f"sock token mismatch {token:#x} != {self._cfg.token:#x}"
+                    )
+                if block_bytes != self._block_bytes:
+                    raise ConnectionError(
+                        f"sock block_bytes mismatch {block_bytes} != "
+                        f"{self._block_bytes}: block_mb must match on both peers"
+                    )
+                fd.settimeout(None)
+                self._adopt(fd, session)
+            except Exception:
+                if fd is not None:
+                    try:
+                        fd.close()
+                    except OSError:
+                        pass
+                if self._stopped:
+                    return
+                time.sleep(backoff)
+                backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX_S)
+                continue
+            # link adopted: park until it dies, then rebuild
+            self._broken_ev.wait()
+            self._broken_ev.clear()
+            backoff = _RECONNECT_BACKOFF_S
+            if self._stopped or not self._auto_reconnect:
+                return
+
+    def _serve_adopt(self, fd: socket.socket, session: int, peer_block_bytes: int) -> None:
+        """Listener thread entry: validate + reply + adopt (the accept-side
+        half of the handshake; token routing already matched)."""
+        try:
+            if peer_block_bytes != self._block_bytes:
+                raise ConnectionError(
+                    f"sock block_bytes mismatch {peer_block_bytes} != "
+                    f"{self._block_bytes}: block_mb must match on both peers"
+                )
+            _sock_tune(fd, self._cfg.traffic_class)
+            fd.sendall(_pack_hs(self._session, self._cfg.token, self._block_bytes))
+            fd.settimeout(None)
+            self._adopt(fd, session)
+        except Exception:
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+    def _adopt(self, fd: socket.socket, peer_session: int) -> None:
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            # A link REPLACED while still alive fails its in-flight ops
+            # (delivery state belongs to the old session). A FIRST
+            # adoption keeps registered waiters -- pre-connect submissions
+            # must survive to the new session, exactly like UHC1 tasks
+            # queued before the first link; and after a BREAK the old
+            # session's ops were already failed at death time, while
+            # waiters registered inside the broken window belong to the
+            # NEW session.
+            if self._sock is not None:
+                self._fail_inflight_locked(
+                    ConnectionError("link replaced by a new adoption")
+                )
+            self._sock = fd
+            self._peer_session = peer_session
+            self._fail_reason = None
+            restart = (
+                self._last_adopted_session != 0
+                and self._last_adopted_session != peer_session
+            )
+            self._last_adopted_session = peer_session
+            self._broken_ev.clear()
+            self._ready_ev.set()
+        if restart:
+            for cb in list(self._restart_cbs):
+                cb()
+        self._recv_threads = [t for t in self._recv_threads if t.is_alive()]
+        t = threading.Thread(
+            target=self._recv_loop,
+            args=(fd, gen),
+            name=f"lwd-sock-recv-{self._name}",
+            daemon=True,
+        )
+        self._recv_threads.append(t)
+        t.start()
+
+    # -- io surface ----------------------------------------------------- #
+    @property
+    def ready(self) -> bool:
+        return self._ready_ev.is_set()
+
+    @property
+    def peer_session(self) -> int:
+        return self._peer_session
+
+    def wait_ready(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            self._ready_ev.wait()
+            return True
+        return self._ready_ev.wait(timeout)
+
+    def on_peer_restart(self, cb: Callable[[], None]) -> None:
+        """Fires once per ADOPTION whose session differs from the previous
+        one (the UHC1 session-fingerprint semantics; the first adoption
+        only baselines)."""
+        self._restart_cbs.append(cb)
+
+    def set_reap_hook(self, hook: Callable[[], None]) -> None:
+        """Pool-starvation callback: the io layer queries pending H2D
+        events and returns finished blocks. Called from acquire loops
+        only, never with the channel lock held."""
+        self._reap_hook = hook
+
+    def hint_reap(self) -> None:
+        hook = self._reap_hook
+        if hook is not None:
+            hook()
+
+    def acquire_block(self) -> SockBlock:
+        """Take one block (blocking; backpressure). Starvation drives the
+        reap hook so H2D-completed blocks return promptly; a broken or
+        closing link fails fast instead of parking the caller forever."""
+        while True:
+            if self._stopped:
+                raise RuntimeError(f"sock channel {self._name} is closed")
+            if not self._ready_ev.is_set():
+                raise RuntimeError(
+                    f"sock channel {self._name} is broken: "
+                    f"{self._fail_reason!r}"
+                )
+            blk = self._pool.get(timeout=_ACQUIRE_POLL_S)
+            if blk is not None:
+                return blk
+            self.hint_reap()
+
+    def release_block(self, blk: SockBlock) -> None:
+        self._pool.release(blk)
+
+    def send(self, tag: int, blk: SockBlock, size: int, cb: Callable[[SockFrameOp], None]) -> None:
+        """One frame from a pool block; synchronous on the caller (io
+        sender) thread. Completion -- success or link-class error -- is
+        delivered through cb BEFORE returning; the block may be reused as
+        soon as cb has run (the kernel copied the bytes out at sendall)."""
+        if size > self._block_bytes:
+            cb(SockFrameOp(tag=tag, error=RuntimeError(
+                f"frame {size} > block {self._block_bytes} on {self._name}"
+            )))
+            return
+        with self._lock:
+            fd = self._sock if self._ready_ev.is_set() else None
+            gen = self._gen
+        if fd is None:
+            cb(SockFrameOp(tag=tag, error=RuntimeError(
+                f"sock channel {self._name} not available: {self._fail_reason!r}"
+            )))
+            return
+        try:
+            fd.sendall(_FR_HDR.pack(_FR_MAGIC, _FR_HDR_SIZE, tag, size))
+            fd.sendall(blk.view(size))
+        except Exception as exc:
+            self._on_link_error(gen, exc)
+            cb(SockFrameOp(tag=tag, error=RuntimeError(
+                f"sock send failed on {self._name}: {exc!r}"
+            )))
+            return
+        cb(SockFrameOp(tag=tag, size=size))
+
+    def recv(self, tag: int, cb: Callable[[SockFrameOp], None]) -> None:
+        """Register one receive for a tag (queue style: one arrival
+        consumes one waiter; several posts pair up in order). A frame that
+        already arrived is delivered inline -- the callback only enqueues
+        async H2D work, so running it on the caller thread is safe."""
+        with self._lock:
+            parked = self._parked.get(tag)
+            if parked:
+                blk, size = parked.pop(0)
+                if not parked:
+                    self._parked.pop(tag, None)
+            else:
+                self._waiters.setdefault(tag, deque()).append(cb)
+                return
+        cb(SockFrameOp(tag=tag, size=size, frame=blk.view(size), block=blk))
+
+    def discard(self, tag: int) -> None:
+        """Silently drop this tag's frame: register the skip if it has not
+        arrived yet, or drop it immediately if it is already parked. A
+        byte stream cannot be skipped, so the recv thread still drains the
+        frame's bytes into the scratch buffer."""
+        with self._lock:
+            parked = self._parked.get(tag)
+            if parked:
+                blk, _size = parked.pop(0)
+                if not parked:
+                    self._parked.pop(tag, None)
+                self._pool.release(blk)
+                return
+            self._skipped.add(tag)
+
+    def fail(self, reason: Any) -> None:
+        """Tear the link down at once (control-plane verdict): in-flight
+        ops end with ERROR and the connect side rebuilds."""
+        with self._lock:
+            self._on_link_error_locked(reason)
+
+    def close(self, timeout: float = 2.0) -> None:
+        self._stopped = True
+        with self._lock:
+            fd, self._sock = self._sock, None
+            self._gen += 1
+            self._ready_ev.clear()
+            self._fail_inflight_locked(RuntimeError("sock channel closed"))
+        self._broken_ev.set()  # wake the supervisor for a prompt exit
+        if fd is not None:
+            try:
+                fd.close()
+            except OSError:
+                pass
+        if self._listener is not None:
+            self._listener.detach()
+            self._listener = None
+        for t in list(self._recv_threads):
+            t.join(timeout=timeout)
+
+    # -- internals ------------------------------------------------------ #
+    def _recv_loop(self, fd: socket.socket, gen: int) -> None:
+        """One adopted link's delivery loop: header -> (discard | land ->
+        dispatch | park). Pool starvation reaps finished H2D blocks; a
+        dead link (EOF/reset/keepalive) ends with every in-flight op
+        failed."""
+        while True:
+            try:
+                raw = _recv_exact(fd, _FR_HDR_SIZE, what="sock frame header")
+                magic, hdrlen, tag, length = _FR_HDR.unpack(bytes(raw))
+                if magic != _FR_MAGIC or hdrlen != _FR_HDR_SIZE:
+                    raise ConnectionError(f"bad sock frame magic {magic!r}")
+                if length > self._block_bytes:
+                    raise ConnectionError(
+                        f"sock frame {length} > block {self._block_bytes} "
+                        f"on {self._name}"
+                    )
+                with self._lock:
+                    stale = gen != self._gen
+                    skipped = tag in self._skipped
+                    if skipped:
+                        self._skipped.discard(tag)
+                if stale:
+                    return
+                if skipped:
+                    self._drain(fd, length)
+                    continue
+                blk = self.acquire_block()
+                with self._lock:
+                    if gen != self._gen:
+                        self._pool.release(blk)
+                        return
+                _recv_into_exact(fd, blk.view(length), length)
+                self._dispatch(tag, blk, length)
+            except Exception as exc:
+                self._on_link_error(gen, exc)
+                return
+
+    def _drain(self, fd: socket.socket, length: int) -> None:
+        mv = memoryview(self._scratch)
+        got = 0
+        while got < length:
+            m = fd.recv_into(mv, min(_DRAIN_CHUNK, length - got))
+            if m == 0:
+                raise ConnectionError("peer closed mid-frame (discard)")
+            got += m
+
+    def _dispatch(self, tag: int, blk: SockBlock, size: int) -> None:
+        with self._lock:
+            waiters = self._waiters.get(tag)
+            cb = waiters.popleft() if waiters else None
+            if cb is None:
+                self._parked.setdefault(tag, []).append((blk, size))
+                return
+            if not waiters:
+                self._waiters.pop(tag, None)
+        cb(SockFrameOp(tag=tag, size=size, frame=blk.view(size), block=blk))
+
+    def _on_link_error(self, gen: int, exc: Exception) -> None:
+        with self._lock:
+            if gen != self._gen:
+                return  # a stale thread reporting an already-replaced link
+            self._on_link_error_locked(exc)
+
+    def _on_link_error_locked(self, exc: Any) -> None:
+        """Caller holds _lock. Marks the link dead, fails every in-flight
+        op and parked frame, and lets the supervisor / accept loop bring
+        the link back."""
+        fd, self._sock = self._sock, None
+        self._fail_reason = exc
+        self._ready_ev.clear()
+        self._fail_inflight_locked(exc)
+        self._broken_ev.set()
+        if fd is not None:
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+    def _fail_inflight_locked(self, exc: Exception | None) -> None:
+        """Caller holds _lock: every registered waiter ends with ERROR
+        (delivery state is unknown, never replayed -- the UHC1 rule) and
+        every parked block returns to the pool."""
+        for tag in list(self._waiters):
+            for cb in list(self._waiters.pop(tag)):
+                cb(SockFrameOp(tag=tag, error=RuntimeError(f"sock link broken: {exc!r}")))
+        for tag in list(self._parked):
+            for blk, _size in self._parked.pop(tag):
+                self._pool.release(blk)
+        self._skipped.clear()
+
+
+def open_sock_channel(
+    cfg: SockConfig,
+    *,
+    serve: bool,
+    host: str,
+    port: int,
+) -> SockChannel:
+    """Factory mirroring open_transport's embedded mode: connect or serve,
+    background link building, non-blocking return."""
+    name = f"{port}" if serve else f"cli:{host}:{port}"
+    ch = SockChannel(cfg, name=name)
+    if serve:
+        ch.serve_start(host, port)
+    else:
+        ch.connect_start(host, port)
+    return ch
