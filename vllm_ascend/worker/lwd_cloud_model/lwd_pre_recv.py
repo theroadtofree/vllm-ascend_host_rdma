@@ -320,7 +320,9 @@ def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None
                 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S,
             )
             timeout_s = _EXPOSE_WIRE_TIMEOUT_DEFAULT_S
-    from vllm_ascend.distributed.lwd_data_plane import lwd_get_data_plane
+    from vllm_ascend.distributed.lwd_data_plane.lwd_data_plane import (
+        lwd_get_data_plane,
+    )
 
     items = lwd_get_data_plane().inflight_wire_events(LwdChannelType.UP)
     if not items:
