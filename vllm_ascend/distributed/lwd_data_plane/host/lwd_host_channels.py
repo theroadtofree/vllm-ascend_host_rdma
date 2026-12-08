@@ -546,69 +546,69 @@ def _build_connection_ios(conn: LwdDPConnection, listener: LwdUcxListener | None
             else:
                 op = "recv" if channel is LwdChannelType.UP else "send"
                 serve = True
-        if lwd_host_transport() == "sock":
-            # The fork point of the two host data-plane schemes: everything
-            # above this branch (queue, registry, watermarks, restart wiring)
-            # is backend-agnostic, and sock_channel/sock_io below it import
-            # nothing from the UCX family. The shared cloud listener is
-            # managed by sock_channel's registry, so the ucx listener
-            # argument is intentionally not forwarded. Sidecar/daemon mode
-            # is a UCX-only feature and fails fast here.
-            if plan.sidecar:
-                raise RuntimeError(
-                    "[LWD] LWD_HOST_TRANSPORT=sock supports embedded "
-                    "deployment only (sidecar/daemon mode is UCX-only)"
+            if lwd_host_transport() == "sock":
+                # The fork point of the two host data-plane schemes: everything
+                # above this branch (queue, registry, watermarks, restart wiring)
+                # is backend-agnostic, and sock_channel/sock_io below it import
+                # nothing from the UCX family. The shared cloud listener is
+                # managed by sock_channel's registry, so the ucx listener
+                # argument is intentionally not forwarded. Sidecar/daemon mode
+                # is a UCX-only feature and fails fast here.
+                if plan.sidecar:
+                    raise RuntimeError(
+                        "[LWD] LWD_HOST_TRANSPORT=sock supports embedded "
+                        "deployment only (sidecar/daemon mode is UCX-only)"
+                    )
+                from vllm_ascend.distributed.lwd_data_plane.host.sock_io import (
+                    LwdNpuSockChannelIo,
+                    LwdNpuSockChannelIoConfig,
                 )
-            from vllm_ascend.distributed.lwd_data_plane.host.sock_io import (
-                LwdNpuSockChannelIo,
-                LwdNpuSockChannelIoConfig,
-            )
 
-            io = LwdNpuSockChannelIo(
-                channel,
-                torch.npu.Stream(priority=-1),
-                LwdNpuSockChannelIoConfig(
-                    op=op,
-                    up_block_mb=plan.up_block_mb,
-                    down_block_mb=plan.down_block_mb,
-                    host=addr,
-                    port=port,
-                    serve=serve,
-                    token=_link_token(
-                        conn.connection_id.edge_id,
-                        conn.connection_id.cloud_id,
-                        conn.connection_id.dp_idx,
-                        channel,
+                io = LwdNpuSockChannelIo(
+                    channel,
+                    torch.npu.Stream(priority=-1),
+                    LwdNpuSockChannelIoConfig(
+                        op=op,
+                        up_block_mb=plan.up_block_mb,
+                        down_block_mb=plan.down_block_mb,
+                        host=addr,
+                        port=port,
+                        serve=serve,
+                        token=_link_token(
+                            conn.connection_id.edge_id,
+                            conn.connection_id.cloud_id,
+                            conn.connection_id.dp_idx,
+                            channel,
+                        ),
+                        traffic_class=plan.qos.traffic_class,
+                        sl=plan.qos.sl,
+                        submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     ),
-                    traffic_class=plan.qos.traffic_class,
-                    sl=plan.qos.sl,
-                    submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
-                ),
-            )
-        else:
-            io = LwdNpuUcxChannelIo(
-                channel,
-                torch.npu.Stream(priority=-1),
-                LwdNpuUcxChannelIoConfig(
-                    op=op,
-                    up_block_mb=plan.up_block_mb,
-                    down_block_mb=plan.down_block_mb,
-                    host=addr,
-                    port=port,
-                    serve=serve,
-                    token=_link_token(
-                        conn.connection_id.edge_id,
-                        conn.connection_id.cloud_id,
-                        conn.connection_id.dp_idx,
-                        channel,
+                )
+            else:
+                io = LwdNpuUcxChannelIo(
+                    channel,
+                    torch.npu.Stream(priority=-1),
+                    LwdNpuUcxChannelIoConfig(
+                        op=op,
+                        up_block_mb=plan.up_block_mb,
+                        down_block_mb=plan.down_block_mb,
+                        host=addr,
+                        port=port,
+                        serve=serve,
+                        token=_link_token(
+                            conn.connection_id.edge_id,
+                            conn.connection_id.cloud_id,
+                            conn.connection_id.dp_idx,
+                            channel,
+                        ),
+                        listener=listener,
+                        transport_mode="daemon" if plan.sidecar else "embedded",
+                        traffic_class=plan.qos.traffic_class,
+                        sl=plan.qos.sl,
+                        submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     ),
-                    listener=listener,
-                    transport_mode="daemon" if plan.sidecar else "embedded",
-                    traffic_class=plan.qos.traffic_class,
-                    sl=plan.qos.sl,
-                    submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
-                ),
-            )
+                )
             # Peer-restart recovery (embedded): the transport's session
             # fingerprint change re-baselines this FIFO, and the cloud's
             # UP recv IO additionally drops its connection's early-recv
