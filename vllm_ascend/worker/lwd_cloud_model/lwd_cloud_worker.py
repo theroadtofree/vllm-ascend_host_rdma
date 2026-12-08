@@ -45,6 +45,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import (
     LwdHostStager,
     LwdHostStageSlotBusy,
 )
+from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import wait_inflight_up_wire
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
@@ -85,6 +86,11 @@ class LwdCloudWorker(LwdWorkerBase):
 
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        # Constructor-held topology view: request-path readers must never
+        # use lwd_data_plane_comm() here -- the tp>1 cloud keeps multiproc
+        # workers, and outside the init context get_current_vllm_config()
+        # raises (the 1120-3 AssertionError).
+        self._lwd_is_host_comm = bool(lwd_config.topology.is_host_comm)
         self._lwd_dp_idx = self.vllm_config.parallel_config.data_parallel_index
         self._lwd_connections = tuple(
             connection.connection_id
@@ -182,6 +188,18 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._lwd_up_post_recvs(scheduler_output)
+
+        if self._lwd_is_early_recv_endpoint:
+            # EXPOSE_WIRE waits here, in the process that owns the comm
+            # thread, the transfer queues and the wire events. The tp>1
+            # cloud keeps multiproc workers: the EngineCore process owns
+            # none of those (its request-path lwd_data_plane_comm() is the
+            # 1120-3 AssertionError), so the wait cannot live at the
+            # engine step head. Waiting on the batch's execution entry
+            # lands the wire segment in the step's latency all the same:
+            # this worker serializes batches, so the pipeline backs up
+            # behind the wait.
+            wait_inflight_up_wire(is_host=self._lwd_is_host_comm)
 
         # finished_req_ids releases runner and host-stage request state.
         if scheduler_output.finished_req_ids:

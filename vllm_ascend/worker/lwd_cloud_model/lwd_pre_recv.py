@@ -269,32 +269,40 @@ def record_irecv_completions(
 # ---------------------------------------------------------------------- #
 
 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S = 10.0
-_EXPOSE_WIRE_HOST_MODE_WARNED = False
+_EXPOSE_WIRE_DEVICE_PLANE_WARNED = False
 
 
-def wait_inflight_up_wire(timeout_s: float | None = None) -> None:
-    """Block until every in-flight UP receive's host block is filled.
+def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None:
+    """Block this worker's execution until every in-flight UP receive's
+    host block is filled.
 
-    The cloud engine step head calls this after the done-MQ drain while
-    EXPOSE_WIRE is on (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts
-    out): receive posts keep their normal (early) timing, so network
-    behaviour is unchanged -- only the step serializes behind wire
+    Called from the endpoint worker's execute_model while EXPOSE_WIRE is
+    on (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out): receive
+    posts keep their normal (early) timing, so network behaviour is
+    unchanged -- only the batch's execution serializes behind wire
     completion, putting the wire segment on the critical path as the
-    upper-bound A/B against the wire-trace lines.  Host transport only;
-    a timeout logs and releases the step (the connection-failure
-    machinery owns the rest).
+    upper-bound A/B against the wire-trace lines.  The wait must run in
+    the endpoint worker's process, the sole owner of the comm thread,
+    the transfer queues and the wire events: on a multiproc executor
+    the EngineCore process holds none of them, and its request-path
+    lwd_data_plane_comm() raises the current-config AssertionError --
+    pass ``is_host`` from the constructor-held topology instead, never
+    derive the mode here.  The device plane (is_host=False) no-ops with
+    a one-time notice: wire and H2D are fused there.  A timeout logs
+    and releases the batch (the connection-failure machinery owns the
+    rest).
     """
-    global _EXPOSE_WIRE_HOST_MODE_WARNED
-    from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels import (
-        lwd_data_plane_comm,
-    )
+    global _EXPOSE_WIRE_DEVICE_PLANE_WARNED
+    from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 
-    if lwd_data_plane_comm() != "host":
-        if not _EXPOSE_WIRE_HOST_MODE_WARNED:
-            _EXPOSE_WIRE_HOST_MODE_WARNED = True
+    if not LwdControlDiag.expose_wire_enabled():
+        return
+    if not is_host:
+        if not _EXPOSE_WIRE_DEVICE_PLANE_WARNED:
+            _EXPOSE_WIRE_DEVICE_PLANE_WARNED = True
             lwd_logger.warning(
-                "[LWD][expose-wire] EXPOSE_WIRE is on (default) but needs "
-                "host transport; ignored"
+                "[LWD][expose-wire] EXPOSE_WIRE is on (default) but the "
+                "device plane fuses wire and H2D; nothing to expose"
             )
         return
     if timeout_s is None:
