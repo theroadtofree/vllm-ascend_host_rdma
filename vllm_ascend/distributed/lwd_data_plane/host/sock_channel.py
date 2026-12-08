@@ -45,6 +45,7 @@ one-port-per-cloud-DP sharing.
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import socket
@@ -54,6 +55,10 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
+
+# Standard logging only: this module stays free of torch/vllm imports and
+# vllm's root logging config picks the messages up.
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------- #
 # Wire constants                                                        #
@@ -332,12 +337,27 @@ class SockListener:
                 _HS_FMT, bytes(raw)
             )
             if magic != _HS_MAGIC or ver != _HS_VERSION:
-                raise ConnectionError(f"bad sock handshake magic {magic!r}")
+                # A non-SK1 first frame usually means the peer runs the UCX
+                # backend: both peers must select the same LWD_HOST_TRANSPORT.
+                raise ConnectionError(
+                    f"bad sock handshake magic {magic!r} (peer speaks another"
+                    " wire? check LWD_HOST_TRANSPORT on both peers)"
+                )
             channel = self._routes.get(token)
             if channel is None:
-                raise ConnectionError(f"unregistered sock token {token:#x}")
+                raise ConnectionError(
+                    f"unregistered sock token {token:#x} on {self._host}:{self._port}"
+                    f" ({len(self._routes)} registered): the topology's"
+                    " connection list differs between the peers"
+                )
             channel._serve_adopt(fd, session, block_bytes)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[sock] listener %s:%d rejected a connection: %r",
+                self._host,
+                self._port,
+                exc,
+            )
             try:
                 fd.close()
             except OSError:
@@ -414,8 +434,12 @@ class SockChannel:
         while not self._stopped:
             fd = None
             try:
+                # Connect phase gets a short budget: a dropped route must
+                # surface as a fast (logged) retry, not a 600s silent hang
+                # inside warmup's window. The handshake read below restores
+                # the full hs_timeout.
                 fd = socket.create_connection(
-                    (host, port), timeout=self._cfg.hs_timeout_s
+                    (host, port), timeout=min(self._cfg.hs_timeout_s, 10.0)
                 )
                 _sock_tune(fd, self._cfg.traffic_class)
                 fd.sendall(_pack_hs(self._session, self._cfg.token, self._block_bytes))
@@ -437,7 +461,7 @@ class SockChannel:
                     )
                 fd.settimeout(None)
                 self._adopt(fd, session)
-            except Exception:
+            except Exception as exc:
                 if fd is not None:
                     try:
                         fd.close()
@@ -445,6 +469,17 @@ class SockChannel:
                         pass
                 if self._stopped:
                     return
+                # Diagnosability: an unreachable peer, a rejected token or a
+                # backend mismatch would otherwise retry silently forever and
+                # the edge would sit in warmup until its window expires.
+                logger.warning(
+                    "[sock] %s connect/handshake to %s:%d failed (retrying in %.2fs): %r",
+                    self._name,
+                    host,
+                    port,
+                    backoff,
+                    exc,
+                )
                 time.sleep(backoff)
                 backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX_S)
                 continue
@@ -500,6 +535,7 @@ class SockChannel:
             self._last_adopted_session = peer_session
             self._broken_ev.clear()
             self._ready_ev.set()
+        logger.info("[sock] %s link adopted (peer session=%#x)", self._name, peer_session)
         if restart:
             for cb in list(self._restart_cbs):
                 cb()
