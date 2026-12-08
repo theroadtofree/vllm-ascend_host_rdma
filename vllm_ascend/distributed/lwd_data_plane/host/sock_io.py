@@ -365,29 +365,42 @@ class LwdNpuSockChannelIo:
                 )
             return
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
-        t0 = time.monotonic()
-        with torch.inference_mode(), torch.npu.stream(self._stream):
-            mv = memoryview(stg.buf)
-            dst = torch.frombuffer(mv[:payload_bytes], dtype=tensor.dtype)
-            dst.copy_(tensor.reshape(dst.shape))
-            if aux_bytes:
-                adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
-                adst.copy_(aux_tensor.reshape(adst.shape))
-        if self._tr_d2h:
-            self._tr_d2h = False
-            lwd_logger.info(
-                "[sock-trace] %s SEND_D2H seqno=%s dur=%.1fms",
-                self.tag,
-                seqno,
-                (time.monotonic() - t0) * 1000,
-            )
         event = SockDoneEvent()
-        # bind BEFORE send: the handle must be in place before the
-        # synchronous wire completion runs the callback.
-        future._bind(handles=[], done_event=event)
-        self._ch.send(tag, stg, total, cb=self._send_done(event, future))
+        sent = False
+        try:
+            t0 = time.monotonic()
+            with torch.inference_mode(), torch.npu.stream(self._stream):
+                mv = memoryview(stg.buf)
+                dst = torch.frombuffer(mv[:payload_bytes], dtype=tensor.dtype)
+                dst.copy_(tensor.reshape(dst.shape))
+                if aux_bytes:
+                    adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
+                    adst.copy_(aux_tensor.reshape(adst.shape))
+            if self._tr_d2h:
+                self._tr_d2h = False
+                lwd_logger.info(
+                    "[sock-trace] %s SEND_D2H seqno=%s dur=%.1fms",
+                    self.tag,
+                    seqno,
+                    (time.monotonic() - t0) * 1000,
+                )
+            # bind BEFORE send: the handle must be in place before the
+            # synchronous wire completion runs the callback.
+            future._bind(handles=[], done_event=event)
+            self._ch.send(tag, stg, total, cb=self._send_done(event, stg, future))
+            sent = True
+        finally:
+            if not sent:
+                # D2H/bind failed before the wire took the block: hand it
+                # back the same way the completion callback would have.
+                self._ch.release_block(stg)
 
-    def _send_done(self, event: SockDoneEvent, future: Any) -> Callable[[SockFrameOp], None]:
+    def _send_done(
+        self,
+        event: SockDoneEvent,
+        stg: Any,
+        future: Any,
+    ) -> Callable[[SockFrameOp], None]:
         def cb(op: SockFrameOp) -> None:
             if self._tr_send_done:
                 self._tr_send_done = False
@@ -398,6 +411,11 @@ class LwdNpuSockChannelIo:
                     op.size,
                     op.error,
                 )
+            # Completion = the kernel copied the bytes out (sendall
+            # returned): the staging block MUST return to the wire pool
+            # here, or the in-flight cap drains to zero and every send
+            # after the 4th wedges the sender thread forever.
+            self._ch.release_block(stg)
             event.set()
             if op.error is not None:
                 with contextlib.suppress(Exception):
@@ -454,6 +472,9 @@ class LwdNpuSockChannelIo:
                         f"expect {payload_len}+{aux_len}"
                     )
                     future._finalize(error=err)
+                    # The H2D never started, so the landed block is safe to
+                    # return right now; after this the link dies anyway.
+                    self._ch.release_block(op.block)
                     self._ch.fail(err)
                     return
                 with torch.inference_mode(), torch.npu.stream(stream):

@@ -203,5 +203,49 @@ def test_peer_restart_fires_on_new_process_session() -> None:
         server.close()
 
 
+def test_send_pool_recycles_across_many_frames() -> None:
+    """Staging-block recycle discipline the io layer must follow: the
+    send-completion callback releases the block, so a 4-block pool serves
+    any number of sequential frames. A lost release (the sock_io._send_done
+    bug) wedges frame #5 inside acquire_block forever."""
+    server, client, _port = _make_pair(token=0x4EC9, block_mb=1)
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+
+        n_frames = 10  # > 4 pool blocks
+        done = []
+        sink = _Collector()
+        server.recv(100, sink)
+
+        def _send_all() -> None:
+            for i in range(n_frames):
+                blk = client.acquire_block()
+                payload = bytes([i]) * 512
+                blk.buf[: len(payload)] = payload
+                sent = _Collector()
+                client.send(
+                    100,
+                    blk,
+                    len(payload),
+                    lambda op, _b=blk: (
+                        client.release_block(_b),  # the discipline under test
+                        None,
+                    )[1],
+                )
+
+        import threading
+
+        worker = threading.Thread(target=_send_all, daemon=True)
+        worker.start()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive(), (
+            f"sender wedged after {n_frames} frames: staging blocks are not recycled"
+        )
+        assert client._pool.qsize() == client._pool.blocks.__len__(), "pool drained"
+    finally:
+        client.close()
+        server.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
