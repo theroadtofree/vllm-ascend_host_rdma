@@ -36,6 +36,7 @@ identical on both peers and verified per link at handshake.
 from __future__ import annotations
 
 import contextlib
+import os
 import queue
 import threading
 import time
@@ -68,6 +69,32 @@ _HS_TIMEOUT_S = 600.0
 # carry seqnos; only defends the queue's non-sequenced path — at most one
 # such frame in flight at a time).
 _NO_SEQNO_TAG = 1 << 60
+
+
+def _wire_trace_enabled() -> bool:
+    """Per-frame wire-segment tracing (VLLM_ASCEND_LWD_WIRE_TRACE=1, read
+    on the spot like the control-plane diag switches).  Off by default:
+    one log line per frame in each direction."""
+    return os.getenv("VLLM_ASCEND_LWD_WIRE_TRACE") == "1"
+
+
+def _wire_trace(
+    phase: str, tag_str: str, seqno: int | None, size: int | None, err: Any = None
+) -> None:
+    """One wire-segment sample.  ``mono`` pairs same-host endpoints
+    (POSTED->SENT_DONE on the sender, SUBMIT->RECV_DONE on the receiver);
+    ``wall`` pairs cross-host endpoints (edge POSTED <-> cloud RECV_DONE)
+    and needs NTP-synced clocks."""
+    lwd_logger.info(
+        "[LWD][wire-trace] %s ch=%s tag=%s bytes=%s err=%r mono=%.6f wall=%.6f",
+        phase,
+        tag_str,
+        seqno,
+        size,
+        err,
+        time.monotonic(),
+        time.time(),
+    )
 
 
 @dataclass(frozen=True)
@@ -233,6 +260,7 @@ class LwdNpuUcxChannelIo:
         future: Any,
         *,
         post_h2d: Any = None,
+        wire_event: threading.Event | None = None,
     ) -> None:
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
         if self._tr_submit_recv:
@@ -246,7 +274,9 @@ class LwdNpuUcxChannelIo:
                 aux_buffer.numel() if aux_buffer is not None else 0,  # symbolic-meta-ok: log-only size
                 req.stage_segments is not None,
             )
-        self._ch.recv(tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d))
+        self._ch.recv(
+            tag, cb=self._recv_cb(buffer, aux_buffer, future, req, post_h2d, wire_event)
+        )
 
     def add_skipped(self, seqno: int) -> None:
         """Silently drop this seqno's frame on the recv side: a pre-armed
@@ -334,6 +364,13 @@ class LwdNpuUcxChannelIo:
             future._bind(handles=[], done_event=event)
             self._ch.send(tag, stg.addr, total, ref=stg, cb=self._send_done(event, stg, future))
             sent = True
+            if _wire_trace_enabled():
+                # Wire segment start (sender view): the D2H above finished
+                # and the frame is in UCX's hands -- for RNDV the bulk RDMA
+                # still waits for the peer's receive post, so POSTED->
+                # SENT_DONE also spans the peer's posting delay (the edge
+                # DOWN posts at unembed time).
+                _wire_trace("POSTED", self.tag, tag, total)
         finally:
             if not sent:
                 self._ch.release_staging(stg)
@@ -343,6 +380,8 @@ class LwdNpuUcxChannelIo:
             if self._tr_send_done:
                 self._tr_send_done = False
                 lwd_logger.info("[ucx-trace] %s SEND_DONE tag=%d size=%s err=%r", self.tag, op.tag, op.size, op.error)
+            if _wire_trace_enabled():
+                _wire_trace("SENT_DONE", self.tag, op.tag, op.size, op.error)
             # op completion = data handed over: return the staging block
             # to the library pool.
             self._ch.release_staging(stg)
@@ -368,11 +407,25 @@ class LwdNpuUcxChannelIo:
         future: Any,
         req: Any,
         post_h2d: Any = None,
+        wire_event: threading.Event | None = None,
     ) -> Callable[[Any], None]:
         stream = self._stream
         tag_str = self.tag
 
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
+            # Wire segment end: the host block is fully written at callback
+            # entry, before any H2D.  Release the EXPOSE_WIRE waiter first
+            # so the ordering holds even if the handling below raises.
+            if wire_event is not None:
+                wire_event.set()
+            if _wire_trace_enabled():
+                _wire_trace(
+                    "RECV_DONE",
+                    tag_str,
+                    op.tag,
+                    len(op.data) if op.data is not None else None,
+                    op.error,
+                )
             if self._tr_recv_done:
                 self._tr_recv_done = False
                 lwd_logger.info(

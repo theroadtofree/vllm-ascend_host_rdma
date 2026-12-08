@@ -23,9 +23,12 @@ import base64
 import json
 import os
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend import envs
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId, LwdChannelType
@@ -259,3 +262,81 @@ def record_irecv_completions(
                 _watermarks[key] = seqno
                 advanced.append(item)
     return advanced
+
+
+# ---------------------------------------------------------------------- #
+# EXPOSE_WIRE: serialize the cloud step behind the UP wire segment         #
+# ---------------------------------------------------------------------- #
+
+_EXPOSE_WIRE_TIMEOUT_DEFAULT_S = 10.0
+_EXPOSE_WIRE_HOST_MODE_WARNED = False
+
+
+def wait_inflight_up_wire(timeout_s: float | None = None) -> None:
+    """Block until every in-flight UP receive's host block is filled.
+
+    VLLM_ASCEND_LWD_EXPOSE_WIRE=1 calls this from the cloud engine step
+    head, after the done-MQ drain: receive posts keep their normal
+    (early) timing, so network behaviour is unchanged -- only the step
+    serializes behind wire completion, putting the wire segment on the
+    critical path as the upper-bound A/B against the WIRE_TRACE
+    timestamps.  Host transport only; a timeout logs and releases the
+    step (the connection-failure machinery owns the rest).
+    """
+    global _EXPOSE_WIRE_HOST_MODE_WARNED
+    from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels import (
+        lwd_data_plane_comm,
+    )
+
+    if lwd_data_plane_comm() != "host":
+        if not _EXPOSE_WIRE_HOST_MODE_WARNED:
+            _EXPOSE_WIRE_HOST_MODE_WARNED = True
+            lwd_logger.warning(
+                "[LWD][expose-wire] EXPOSE_WIRE needs host transport; ignored"
+            )
+        return
+    if timeout_s is None:
+        try:
+            timeout_s = float(
+                os.getenv(
+                    "VLLM_ASCEND_LWD_EXPOSE_WIRE_TIMEOUT_S",
+                    _EXPOSE_WIRE_TIMEOUT_DEFAULT_S,
+                )
+            )
+        except ValueError:
+            lwd_logger.warning(
+                "[LWD][expose-wire] invalid "
+                "VLLM_ASCEND_LWD_EXPOSE_WIRE_TIMEOUT_S; using %.1fs",
+                _EXPOSE_WIRE_TIMEOUT_DEFAULT_S,
+            )
+            timeout_s = _EXPOSE_WIRE_TIMEOUT_DEFAULT_S
+    from vllm_ascend.distributed.lwd_data_plane import lwd_get_data_plane
+
+    items = lwd_get_data_plane().inflight_wire_events(LwdChannelType.UP)
+    if not items:
+        return
+    started = time.monotonic()
+    deadline = started + timeout_s
+    stalled: list[tuple[ConnectionId, int | None]] = []
+    for index, (_connection, _seqno, event) in enumerate(items):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not event.wait(remaining):
+            stalled = [(connection, seqno) for connection, seqno, _ in items[index:]]
+            break
+    total_ms = (time.monotonic() - started) * 1000
+    if stalled:
+        lwd_logger.error(
+            "[LWD][expose-wire] timeout after %.1fms: %d/%d UP receive(s) "
+            "still on the wire %s; the step proceeds (the failure "
+            "machinery owns the rest)",
+            total_ms,
+            len(stalled),
+            len(items),
+            stalled[:8],
+        )
+    elif total_ms > 0.05:
+        lwd_logger.info(
+            "[LWD][expose-wire] waited %d UP receive(s) wire %.2fms",
+            len(items),
+            total_ms,
+        )

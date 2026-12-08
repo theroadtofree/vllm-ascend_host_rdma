@@ -125,6 +125,24 @@ class LwdDataPlane:
                 return
         queue.skip_seqno(seqno)
 
+    def inflight_wire_events(
+        self, channel_type: LwdChannelType
+    ) -> list[tuple[ConnectionId, int | None, threading.Event]]:
+        """EXPOSE_WIRE: every in-flight receive's wire event of one
+        channel, across connections.  Only host-transport queues carry
+        wire events; the device plane yields an empty list."""
+        with self._lock:
+            queues = [
+                queue
+                for key, queue in self._queues.items()
+                if key[1] is channel_type and key[2] == "recv"
+            ]
+        items: list[tuple[ConnectionId, int | None, threading.Event]] = []
+        for queue in queues:
+            for seqno, event in queue.inflight_wire_events():
+                items.append((queue.connection, seqno, event))
+        return items
+
     # ------------------------------------------------------------------ #
     # Lifecycle                                                           #
     # ------------------------------------------------------------------ #

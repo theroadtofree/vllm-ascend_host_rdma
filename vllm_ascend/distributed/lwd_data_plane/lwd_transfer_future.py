@@ -48,6 +48,11 @@ class LwdTransferFuture:
         self._aux_tensor = aux_tensor
         self._keepalive = keepalive
         self._staged_event = staged_event
+        # EXPOSE_WIRE diagnostics: host-plane receives attach one host event,
+        # set when the receive's host block is filled (UCX callback entry,
+        # before any H2D) and by every error finalize.  Sends and device
+        # (HCCL) recvs fuse wire and H2D and carry none.
+        self._wire_event: threading.Event | None = None
         self._status = LwdTransferStatus.PENDING
         self._error: BaseException | None = None
         self._lock = threading.Lock()
@@ -90,6 +95,15 @@ class LwdTransferFuture:
     @property
     def request(self) -> LwdTransferRequest:
         return self._request
+
+    def set_wire_event(self, event: threading.Event) -> None:
+        """Attach the host-plane receive's wire-completion event
+        (queue-submit time; a deferred future receives it when posted)."""
+        self._wire_event = event
+
+    @property
+    def wire_event(self) -> threading.Event | None:
+        return self._wire_event
 
     def done(self) -> bool:
         """Pure CPU query; never blocks, never touches the device."""
@@ -233,6 +247,11 @@ class LwdTransferFuture:
             self._finalized = True
             self._keepalive = None
             self._handles = []
+            # Error paths (skip/abort/shutdown) never fire the transport
+            # callback; release any EXPOSE_WIRE waiter first (idempotent on
+            # the normal path, where the callback set it long before).
+            if self._wire_event is not None:
+                self._wire_event.set()
             if error is not None:
                 self._status = LwdTransferStatus.ERROR
                 self._error = error

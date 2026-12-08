@@ -23,6 +23,7 @@ future — so ``done()``/``wait()`` semantics are identical to HCCL.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from typing import Any
 
@@ -174,5 +175,18 @@ class LwdHostTransferQueue(LwdTransferQueue):
                 lwd_get_payload_scrambler().descramble(tensor, seed=_seed)
 
         future = into or LwdTransferFuture(req, [], None)
-        io.submit_recv(req.seqno, req, buffer, aux_buffer, future, post_h2d=post_h2d)
+        # EXPOSE_WIRE (host plane only): one host event per posted receive,
+        # set by the UCX callback at entry (host block filled, before any
+        # H2D).  Device (HCCL) recvs fuse wire and H2D and carry none.
+        wire_event = threading.Event()
+        future.set_wire_event(wire_event)
+        io.submit_recv(
+            req.seqno,
+            req,
+            buffer,
+            aux_buffer,
+            future,
+            post_h2d=post_h2d,
+            wire_event=wire_event,
+        )
         return future

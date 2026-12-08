@@ -552,7 +552,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 continue
             lwd_logger.info(
                 "[Lwd][pre-recv] SUBMIT connection=%s channel=%s seqno=%d "
-                "num_tokens=%d aux_rows=%d inflight=%d queued=%d",
+                "num_tokens=%d aux_rows=%d inflight=%d queued=%d ts=%.3f",
                 fields.connection,
                 key[1].value,
                 fields.seqno,
@@ -560,6 +560,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 fields.aux_rows,
                 inflight,
                 queued,
+                time.monotonic(),
             )
 
     def _report_irecv_completions(self) -> None:
