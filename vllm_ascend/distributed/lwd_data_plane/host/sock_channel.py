@@ -65,7 +65,9 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------- #
 _HS_MAGIC = b"SK1\0"
 _HS_VERSION = 1
-_HS_FMT = "!4sBBIQQ"  # magic, ver, rsvd, session, token, block_bytes
+# session/token/block_bytes are all u64 (session is 8 random bytes -- a 32-bit
+# field made struct.pack raise before the header ever reached the wire).
+_HS_FMT = "!4sBBQQQ"  # magic, ver, rsvd, session, token, block_bytes
 _HS_SIZE = struct.calcsize(_HS_FMT)
 
 _FR_MAGIC = b"SKF1"
