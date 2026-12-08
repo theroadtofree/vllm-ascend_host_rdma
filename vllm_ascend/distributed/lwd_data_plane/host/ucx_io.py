@@ -36,7 +36,6 @@ identical on both peers and verified per link at handshake.
 from __future__ import annotations
 
 import contextlib
-import os
 import queue
 import threading
 import time
@@ -71,20 +70,15 @@ _HS_TIMEOUT_S = 600.0
 _NO_SEQNO_TAG = 1 << 60
 
 
-def _wire_trace_enabled() -> bool:
-    """Per-frame wire-segment tracing (VLLM_ASCEND_LWD_WIRE_TRACE=1, read
-    on the spot like the control-plane diag switches).  Off by default:
-    one log line per frame in each direction."""
-    return os.getenv("VLLM_ASCEND_LWD_WIRE_TRACE") == "1"
-
-
 def _wire_trace(
     phase: str, tag_str: str, seqno: int | None, size: int | None, err: Any = None
 ) -> None:
-    """One wire-segment sample.  ``mono`` pairs same-host endpoints
-    (POSTED->SENT_DONE on the sender, SUBMIT->RECV_DONE on the receiver);
-    ``wall`` pairs cross-host endpoints (edge POSTED <-> cloud RECV_DONE)
-    and needs NTP-synced clocks."""
+    """One wire-segment sample (always emitted; visibility follows
+    VLLM_LWD_LOG_LEVEL like every other per-frame LWD line).  ``mono``
+    pairs same-host endpoints (POSTED->SENT_DONE on the sender,
+    SUBMIT->RECV_DONE on the receiver); ``wall`` pairs cross-host
+    endpoints (edge POSTED <-> cloud RECV_DONE) and needs NTP-synced
+    clocks."""
     lwd_logger.info(
         "[LWD][wire-trace] %s ch=%s tag=%s bytes=%s err=%r mono=%.6f wall=%.6f",
         phase,
@@ -364,13 +358,12 @@ class LwdNpuUcxChannelIo:
             future._bind(handles=[], done_event=event)
             self._ch.send(tag, stg.addr, total, ref=stg, cb=self._send_done(event, stg, future))
             sent = True
-            if _wire_trace_enabled():
-                # Wire segment start (sender view): the D2H above finished
-                # and the frame is in UCX's hands -- for RNDV the bulk RDMA
-                # still waits for the peer's receive post, so POSTED->
-                # SENT_DONE also spans the peer's posting delay (the edge
-                # DOWN posts at unembed time).
-                _wire_trace("POSTED", self.tag, tag, total)
+            # Wire segment start (sender view): the D2H above finished and
+            # the frame is in UCX's hands -- for RNDV the bulk RDMA still
+            # waits for the peer's receive post, so POSTED->SENT_DONE also
+            # spans the peer's posting delay (the edge DOWN posts at
+            # unembed time).
+            _wire_trace("POSTED", self.tag, tag, total)
         finally:
             if not sent:
                 self._ch.release_staging(stg)
@@ -380,8 +373,7 @@ class LwdNpuUcxChannelIo:
             if self._tr_send_done:
                 self._tr_send_done = False
                 lwd_logger.info("[ucx-trace] %s SEND_DONE tag=%d size=%s err=%r", self.tag, op.tag, op.size, op.error)
-            if _wire_trace_enabled():
-                _wire_trace("SENT_DONE", self.tag, op.tag, op.size, op.error)
+            _wire_trace("SENT_DONE", self.tag, op.tag, op.size, op.error)
             # op completion = data handed over: return the staging block
             # to the library pool.
             self._ch.release_staging(stg)
@@ -418,14 +410,13 @@ class LwdNpuUcxChannelIo:
             # so the ordering holds even if the handling below raises.
             if wire_event is not None:
                 wire_event.set()
-            if _wire_trace_enabled():
-                _wire_trace(
-                    "RECV_DONE",
-                    tag_str,
-                    op.tag,
-                    len(op.data) if op.data is not None else None,
-                    op.error,
-                )
+            _wire_trace(
+                "RECV_DONE",
+                tag_str,
+                op.tag,
+                len(op.data) if op.data is not None else None,
+                op.error,
+            )
             if self._tr_recv_done:
                 self._tr_recv_done = False
                 lwd_logger.info(

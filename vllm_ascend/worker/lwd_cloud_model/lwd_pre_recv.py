@@ -275,13 +275,14 @@ _EXPOSE_WIRE_HOST_MODE_WARNED = False
 def wait_inflight_up_wire(timeout_s: float | None = None) -> None:
     """Block until every in-flight UP receive's host block is filled.
 
-    VLLM_ASCEND_LWD_EXPOSE_WIRE=1 calls this from the cloud engine step
-    head, after the done-MQ drain: receive posts keep their normal
-    (early) timing, so network behaviour is unchanged -- only the step
-    serializes behind wire completion, putting the wire segment on the
-    critical path as the upper-bound A/B against the WIRE_TRACE
-    timestamps.  Host transport only; a timeout logs and releases the
-    step (the connection-failure machinery owns the rest).
+    The cloud engine step head calls this after the done-MQ drain while
+    EXPOSE_WIRE is on (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts
+    out): receive posts keep their normal (early) timing, so network
+    behaviour is unchanged -- only the step serializes behind wire
+    completion, putting the wire segment on the critical path as the
+    upper-bound A/B against the wire-trace lines.  Host transport only;
+    a timeout logs and releases the step (the connection-failure
+    machinery owns the rest).
     """
     global _EXPOSE_WIRE_HOST_MODE_WARNED
     from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels import (
@@ -292,7 +293,8 @@ def wait_inflight_up_wire(timeout_s: float | None = None) -> None:
         if not _EXPOSE_WIRE_HOST_MODE_WARNED:
             _EXPOSE_WIRE_HOST_MODE_WARNED = True
             lwd_logger.warning(
-                "[LWD][expose-wire] EXPOSE_WIRE needs host transport; ignored"
+                "[LWD][expose-wire] EXPOSE_WIRE is on (default) but needs "
+                "host transport; ignored"
             )
         return
     if timeout_s is None:
