@@ -270,27 +270,77 @@ def record_irecv_completions(
 
 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S = 10.0
 _EXPOSE_WIRE_DEVICE_PLANE_WARNED = False
+_MASK_RATIO_ENV = "VLLM_ASCEND_LWD_WIRE_MASK_RATIO"
+
+
+def _wire_mask_ratio() -> float:
+    """Masked share of in-flight receives, in [0, 1] (default 0 = expose
+    every receive, the full upper bound).  0.9 leaves 9 of every 10
+    receives overlapped exactly as in native operation and exposes the
+    tenth.  Read on the spot; invalid values raise -- the ratio steers
+    production latency, so a typo must fail as loudly as EXPOSE_WIRE's."""
+    raw = os.getenv(_MASK_RATIO_ENV, "0")
+    try:
+        ratio = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"{_MASK_RATIO_ENV} must be a float in [0, 1], got {raw!r}"
+        ) from None
+    if not 0.0 <= ratio <= 1.0:
+        raise ValueError(
+            f"{_MASK_RATIO_ENV} must be a float in [0, 1], got {raw!r}"
+        )
+    return ratio
+
+
+def _wire_mask_sample(connection: ConnectionId, seqno: int | None) -> float:
+    """Stable per-receive sample in [0, 1); ``sample < ratio`` = masked.
+
+    A pure function of (connection, seqno): one receive keeps its verdict
+    across every step it stays in flight (no re-rolling per step, so a
+    slow receive cannot be masked now and waited later), and runs are
+    reproducible -- pure arithmetic, PYTHONHASHSEED cannot touch it.
+    splitmix64's finalizer rather than hash(): tuple-hashing small ints
+    anti-correlates consecutive seqnos (an exposed run never exceeded
+    length 1 over 20k samples) and mildly correlates some connection
+    pairs, while the mixer matches independent sampling at every
+    granularity."""
+    h = (
+        connection.edge_id * 0x9E3779B97F4A7C15
+        + connection.cloud_id * 0xC2B2AE3D27D4EB4F
+        + connection.dp_idx * 0x165667B19E3779F9
+        + (seqno or 0) * 0x27D4EB2F165667C5
+    ) & 0xFFFFFFFFFFFFFFFF
+    # splitmix64 finalizer.
+    h ^= h >> 30
+    h = (h * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    h ^= h >> 27
+    h = (h * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    h ^= h >> 31
+    return h / 0x10000000000000000
 
 
 def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None:
-    """Block this worker's execution until every in-flight UP receive's
-    host block is filled.
+    """Block this worker's execution until the exposed share of in-flight
+    UP receives' host blocks is filled.
 
     Called from the endpoint worker's execute_model while EXPOSE_WIRE is
     on (default on; VLLM_ASCEND_LWD_EXPOSE_WIRE=0 opts out): receive
     posts keep their normal (early) timing, so network behaviour is
-    unchanged -- only the batch's execution serializes behind wire
-    completion, putting the wire segment on the critical path as the
-    upper-bound A/B against the wire-trace lines.  The wait must run in
-    the endpoint worker's process, the sole owner of the comm thread,
-    the transfer queues and the wire events: on a multiproc executor
-    the EngineCore process holds none of them, and its request-path
-    lwd_data_plane_comm() raises the current-config AssertionError --
-    pass ``is_host`` from the constructor-held topology instead, never
-    derive the mode here.  The device plane (is_host=False) no-ops with
-    a one-time notice: wire and H2D are fused there.  A timeout logs
-    and releases the batch (the connection-failure machinery owns the
-    rest).
+    unchanged -- only the exposed batches' execution serializes behind
+    wire completion, putting the wire segment on the critical path as
+    the upper-bound A/B against the wire-trace lines.
+    VLLM_ASCEND_LWD_WIRE_MASK_RATIO (default 0) samples the masked
+    share per receive; 1.0 degenerates to the fully native overlap.
+    The wait must run in the endpoint worker's process, the sole owner
+    of the comm thread, the transfer queues and the wire events: on a
+    multiproc executor the EngineCore process holds none of them, and
+    its request-path lwd_data_plane_comm() raises the current-config
+    AssertionError -- pass ``is_host`` from the constructor-held
+    topology instead, never derive the mode here.  The device plane
+    (is_host=False) no-ops with a one-time notice: wire and H2D are
+    fused there.  A timeout logs and releases the batch (the
+    connection-failure machinery owns the rest).
     """
     global _EXPOSE_WIRE_DEVICE_PLANE_WARNED
     from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
@@ -320,6 +370,11 @@ def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None
                 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S,
             )
             timeout_s = _EXPOSE_WIRE_TIMEOUT_DEFAULT_S
+    mask_ratio = _wire_mask_ratio()
+    if mask_ratio >= 1.0:
+        # Every receive sampled into the masked share: fully native
+        # overlap, nothing to enumerate and nothing to wait for.
+        return
     from vllm_ascend.distributed.lwd_data_plane.lwd_data_plane import (
         lwd_get_data_plane,
     )
@@ -327,28 +382,39 @@ def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None
     items = lwd_get_data_plane().inflight_wire_events(LwdChannelType.UP)
     if not items:
         return
+    exposed = [
+        (connection, seqno, event)
+        for connection, seqno, event in items
+        if _wire_mask_sample(connection, seqno) >= mask_ratio
+    ]
+    if not exposed:
+        return
     started = time.monotonic()
     deadline = started + timeout_s
     stalled: list[tuple[ConnectionId, int | None]] = []
-    for index, (_connection, _seqno, event) in enumerate(items):
+    for index, (_connection, _seqno, event) in enumerate(exposed):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not event.wait(remaining):
-            stalled = [(connection, seqno) for connection, seqno, _ in items[index:]]
+            stalled = [(connection, seqno) for connection, seqno, _ in exposed[index:]]
             break
     total_ms = (time.monotonic() - started) * 1000
     if stalled:
         lwd_logger.error(
-            "[LWD][expose-wire] timeout after %.1fms: %d/%d UP receive(s) "
-            "still on the wire %s; the step proceeds (the failure "
-            "machinery owns the rest)",
+            "[LWD][expose-wire] timeout after %.1fms: %d/%d exposed UP "
+            "receive(s) still on the wire %s (mask_ratio=%.2f); the batch "
+            "proceeds (the failure machinery owns the rest)",
             total_ms,
             len(stalled),
-            len(items),
+            len(exposed),
             stalled[:8],
+            mask_ratio,
         )
     elif total_ms > 0.05:
         lwd_logger.info(
-            "[LWD][expose-wire] waited %d UP receive(s) wire %.2fms",
+            "[LWD][expose-wire] waited %d/%d UP receive(s) wire %.2fms "
+            "(mask_ratio=%.2f)",
+            len(exposed),
             len(items),
             total_ms,
+            mask_ratio,
         )
