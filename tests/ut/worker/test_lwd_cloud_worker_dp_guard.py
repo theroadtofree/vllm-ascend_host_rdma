@@ -32,9 +32,13 @@ class _ConnectionId:
 
 
 class _HostChannels:
-    def __init__(self, has_listener: bool) -> None:
+    def __init__(self, *, has_io: bool, has_listener: bool) -> None:
+        self._UCX_IOS = {0: object()} if has_io else {}
         self._UCX_LISTENERS = {0: object()} if has_listener else {}
         self.built: list[_ConnectionId] = []
+
+    def lwd_host_has_io(self) -> bool:
+        return bool(self._UCX_IOS)
 
     def lwd_add_runtime_connection(self, conn: SimpleNamespace) -> bool:
         self.built.append(conn.connection_id)
@@ -110,7 +114,7 @@ def test_other_dp_connection_is_skipped_without_state_extension(
 ) -> None:
     """Another DP rank's connection is 'not my job': no state extension,
     no serve-pair build, and a None result distinct from a refusal."""
-    channels = _HostChannels(has_listener=True)
+    channels = _HostChannels(has_io=True, has_listener=True)
     _install_channels(monkeypatch, channels)
     worker = _worker(dp_idx=0)
 
@@ -126,8 +130,8 @@ def test_own_dp_connection_extends_state_on_every_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The owning DP extends state even on a non-endpoint Worker (no
-    listener); it returns None rather than building a serve pair."""
-    channels = _HostChannels(has_listener=False)
+    IO); it returns None rather than building a serve pair."""
+    channels = _HostChannels(has_io=False, has_listener=False)
     _install_channels(monkeypatch, channels)
     worker = _worker(dp_idx=0)
 
@@ -143,7 +147,23 @@ def test_own_dp_endpoint_builds_the_serve_pair(
 ) -> None:
     """The owning DP with the shared listener still builds normally and
     registers early-recv state — the guard must not reject it."""
-    channels = _HostChannels(has_listener=True)
+    channels = _HostChannels(has_io=True, has_listener=True)
+    _install_channels(monkeypatch, channels)
+    worker = _worker(dp_idx=0)
+
+    result = worker.lwd_build_runtime_connection(SimpleNamespace(connection_id=OWN_DP))
+
+    assert result is True
+    assert worker._lwd_connections == (OWN_DP,)
+    assert worker._lwd_early_recv_connections == (OWN_DP,)
+    assert channels.built == [OWN_DP]
+
+
+def test_sidecar_endpoint_builds_without_an_engine_listener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sidecar keeps the listener in the daemon, so IO ownership is the guard."""
+    channels = _HostChannels(has_io=True, has_listener=False)
     _install_channels(monkeypatch, channels)
     worker = _worker(dp_idx=0)
 

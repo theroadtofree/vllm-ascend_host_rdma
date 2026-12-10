@@ -7,34 +7,12 @@ The expert ids travel UP as a segment of `lwd_up_payload.LwdUpPayloadLayout`.
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.v1.lwd_comm.lwd_up_payload import (
+    hash_layer_count as hash_layer_count,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from transformers import PretrainedConfig
-
-
-def hash_layer_count(config: "PretrainedConfig") -> int:
-    """Resolve old/new V4 configs and validate the LWD prefix table layout."""
-    if getattr(config, "model_type", None) != "deepseek_v4":
-        return 0
-    layer_types = getattr(config, "mlp_layer_types", None)
-    if layer_types is not None:
-        hash_layers = [i for i, kind in enumerate(layer_types) if kind == "hash_moe"]
-        count = len(hash_layers)
-        # Transport slots and checkpoint tables are indexed by model layer ID.
-        if hash_layers != list(range(count)):
-            raise ValueError(
-                "LWD DeepSeek V4 requires Hash MoE layers to form a contiguous "
-                f"prefix starting at layer 0; got {hash_layers}"
-            )
-    else:
-        count = getattr(config, "num_hash_layers", None)
-        if count is None:
-            raise ValueError("DeepSeek V4 config requires mlp_layer_types or num_hash_layers")
-    if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= config.num_hidden_layers:
-        raise ValueError(f"Invalid DeepSeek V4 Hash MoE layer count: {count}")
-    return count
 
 
 def merge_hash_expert_ids(

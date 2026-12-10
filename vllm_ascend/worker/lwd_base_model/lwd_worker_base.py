@@ -14,11 +14,17 @@ present) plus the shared data-plane handle.
 
 from __future__ import annotations
 
+from vllm.v1.lwd_observability import lwd_observability
+
 from vllm_ascend.distributed.lwd_data_plane.lwd_data_plane import (
     lwd_get_data_plane,
 )
 from vllm_ascend.distributed.lwd_data_plane.lwd_payload_scrambler import (
     lwd_get_payload_scrambler,
+)
+from vllm_ascend.distributed.lwd_data_plane.lwd_types import (
+    ConnectionId,
+    LwdChannelType,
 )
 from vllm_ascend.worker.worker import NPUWorker
 
@@ -28,10 +34,41 @@ class LwdWorkerBase(NPUWorker):
 
     def init_device(self) -> None:
         super().init_device()
+        self._init_lwd_observability()
         self._init_payload_scrambler()
         # Shared handle to the LWD data-plane singleton; both workers talk
         # to the UP/DOWN channels through it.
         self.comm_service = lwd_get_data_plane()
+
+    def _init_lwd_observability(self) -> None:
+        """Configure the worker process once; pre-configuration marks are no-ops."""
+
+        lwd_config = getattr(self.vllm_config, "lwd_config", None)
+        self._lwd_observability_owner = False
+        if lwd_config is None or lwd_observability.enabled:
+            return
+        parallel_config = self.vllm_config.parallel_config
+        dp_rank = parallel_config.data_parallel_index
+        connections = tuple(
+            connection for connection in lwd_config.connections if connection.connection_id.dp_idx == dp_rank
+        )
+        lwd_observability.configure(
+            lwd_config.topology.observability,
+            role=lwd_config.role,
+            instance_id=lwd_config.instance_id,
+            connections=connections,
+            worker_rank=self.rank,
+            startup_timeout_s=lwd_config.topology.control_plane.handshake_timeout_s,
+            watchdog_enabled=False,
+        )
+        self._lwd_observability_owner = True
+
+    def shutdown(self) -> None:
+        try:
+            super().shutdown()
+        finally:
+            if getattr(self, "_lwd_observability_owner", False):
+                lwd_observability.shutdown()
 
     def _init_payload_scrambler(self) -> None:
         """Bind the process-wide scrambler when feature_ctrl enables it."""
@@ -70,8 +107,30 @@ class LwdWorkerBase(NPUWorker):
         # Ascend-side MC2 groups and the vllm-side TP/EP groups need no
         # override here: native ``init_ascend_model_parallel`` routes to
         # the LWD layout itself when ``lwd_config`` is present.
+        from vllm.distributed.lwd.host import (
+            lwd_data_plane_is_host,
+            lwd_set_peer_restart_handler,
+        )
+
         from vllm_ascend.distributed.lwd_data_plane.lwd_channels import (
             lwd_init_channels,
         )
 
+        if lwd_data_plane_is_host():
+            lwd_set_peer_restart_handler(self._reset_lwd_peer)
         lwd_init_channels()
+
+    def _reset_lwd_peer(
+        self,
+        connection: ConnectionId,
+        channel: LwdChannelType,
+        op: str,
+        drop_early_recv: bool,
+    ) -> None:
+        lwd_get_data_plane().reset_channel_seqno(connection, channel, op)
+        if drop_early_recv:
+            from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import (
+                drop_endpoint_early_recv,
+            )
+
+            drop_endpoint_early_recv(connection)

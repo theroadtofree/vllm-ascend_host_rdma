@@ -120,14 +120,15 @@ def test_spec_collector_ranks_accepted_rows_and_masks_rejected_rows() -> None:
     logits = torch.tensor([[10.0, 10.0, 0.0]]).repeat(3, 1)
     hidden = torch.arange(6).reshape(3, 2).float()
     sampled = torch.tensor([[1, 2, -1]])
-    selection = runner._lwd_pack_spec_down_rows(
+    indices = runner._lwd_prepare_spec_down_indices(
         hidden,
-        logits,
-        sampled,
         SimpleNamespace(num_draft_tokens=[2]),
         np.array([True]),
         ["a"],
     )
+    assert indices is not None
+    indices = indices._replace(data=runner._lwd_h2d_stage_i64(indices.data))
+    selection = runner._lwd_pack_spec_down_rows(hidden, logits, sampled, indices=indices)
     assert selection is not None
     assert selection.ranks[0].tolist() == [1, 2, 0]
     assert selection.counts_dev is not None

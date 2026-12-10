@@ -13,10 +13,11 @@ import threading
 from collections.abc import Callable
 
 import pytest
+from vllm.distributed.lwd import lwd_data_plane as common_plane_module
 
 from vllm_ascend.distributed.lwd_data_plane import lwd_data_plane as plane_module
 from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_transfer_queue import LwdHostTransferQueue
-from vllm_ascend.distributed.lwd_data_plane.host.ucx_io import LwdNpuUcxChannelIo
+from vllm_ascend.distributed.lwd_data_plane.host.ucx_io import LwdBaseUcxChannelIo
 from vllm_ascend.distributed.lwd_data_plane.lwd_data_plane import LwdDataPlane
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_future import LwdTransferFuture
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_queue import LwdTransferQueue
@@ -49,6 +50,7 @@ class _RecordingHostQueue(LwdHostTransferQueue):
     """Host queue with the same execution recorder and no UCX work."""
 
     def __init__(self, *args, **kwargs) -> None:
+        kwargs.setdefault("device", "cpu")
         super().__init__(*args, **kwargs)
         self.executed: list[int] = []
 
@@ -76,8 +78,8 @@ class _SkipTransport:
         self.fail_reasons.append(reason)
 
 
-def _skip_io() -> tuple[LwdNpuUcxChannelIo, _SkipTransport]:
-    io = object.__new__(LwdNpuUcxChannelIo)
+def _skip_io() -> tuple[LwdBaseUcxChannelIo, _SkipTransport]:
+    io = object.__new__(LwdBaseUcxChannelIo)
     transport = _SkipTransport()
     io._op = "recv"
     io._ch = transport
@@ -141,6 +143,21 @@ def test_reset_clears_the_planes_pending_skips_of_the_old_stream(plane: LwdDataP
     assert queue.executed == [0]
 
 
+def test_host_replays_pending_skip_through_the_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending-skip replay must honor the host override's full signature."""
+    monkeypatch.setattr(plane_module, "_queue_class", lambda: _RecordingHostQueue)
+    plane = LwdDataPlane()
+    plane.skip_seqno(UP, seqno=0, op="recv", connection_id=CONNECTION)
+
+    plane.submit_recv(_recv(1))
+
+    queue = plane._queues[(CONNECTION, UP, "recv")]
+    assert isinstance(queue, _RecordingHostQueue)
+    assert queue.executed == [1]
+
+
 def test_reset_keeps_the_coming_back_connection_submittable(plane: LwdDataPlane) -> None:
     """A restart is not an abort: submissions on the connection must keep
     working after the reset (unlike abort_connection's failed marking)."""
@@ -153,7 +170,9 @@ def test_reset_without_a_queue_logs_miss(plane: LwdDataPlane, monkeypatch: pytes
     """Every built IO registers its own reset, so a miss is a wiring bug that
     must surface in the log instead of passing silently."""
     errors: list[str] = []
-    monkeypatch.setattr(plane_module.logger, "error", lambda msg, *args: errors.append(msg % args if args else msg))
+    monkeypatch.setattr(
+        common_plane_module.logger, "error", lambda msg, *args: errors.append(msg % args if args else msg)
+    )
     plane.reset_channel_seqno(ConnectionId(3, 3, 0), UP, "recv")
     assert any("reset_channel_seqno MISS" in message for message in errors)
 

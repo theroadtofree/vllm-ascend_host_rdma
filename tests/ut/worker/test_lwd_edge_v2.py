@@ -101,6 +101,15 @@ def cpu_device_boundaries(monkeypatch):
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(torch, name, allocate)
+
+    class _Event:
+        def record(self) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: _Event())
     yield
 
 

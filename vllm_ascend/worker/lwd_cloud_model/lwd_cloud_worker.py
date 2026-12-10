@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 # ops must initialize before the model_runner chain, otherwise device_op
@@ -281,6 +282,7 @@ class LwdCloudWorker(LwdWorkerBase):
         fields: LwdRecvHintFields,
         recv_buffer: Any,
         stage_segments: list[tuple[Any, int, int]],
+        ready_event: Any | None,
     ) -> LwdTransferRequest:
         """Build a staged UP receive with the exact hash-payload geometry."""
         return LwdTransferRequest(
@@ -293,6 +295,7 @@ class LwdCloudWorker(LwdWorkerBase):
             seqno=fields.seqno,
             aux_num_elements=fields.aux_rows * 3,
             recv_buffer=recv_buffer,
+            recv_buffer_ready_event=ready_event,
             stage_segments=stage_segments,
         )
 
@@ -409,7 +412,9 @@ class LwdCloudWorker(LwdWorkerBase):
 
                 self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
 
-        if not lwd_host_channels._UCX_LISTENERS:
+        if not lwd_host_channels.lwd_host_has_io():
+            # Endpoint ownership is IO ownership; sidecar keeps listeners in
+            # the daemon rather than in this Worker process.
             return None  # not the endpoint Worker; state already extended
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
         if result is True:
@@ -421,6 +426,27 @@ class LwdCloudWorker(LwdWorkerBase):
                     connection_id,
                 )
         return result
+
+    def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
+        """Reset an idle sidecar connection after its edge re-registers.
+
+        The daemon protocol has no restart event. The cloud control plane's
+        fresh registration is therefore the authoritative Edge incarnation
+        boundary. Only the endpoint worker owning early receive acts; other
+        TP ranks return None. Logical invalidation happens before the data-plane
+        reset so no old hint can be submitted between the two steps.
+        """
+        if connection_id not in self._lwd_early_recv_connections:
+            return None
+        self.drop_connection_early_recv(connection_id)
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        lwd_host_channels.lwd_reset_peer_connection(connection_id)
+        lwd_logger.info(
+            "[LWD][pre-recv] sidecar peer reset connection=%s",
+            connection_id,
+        )
+        return True
 
     def _lwd_early_recv_loop(self) -> None:
         """Comm thread body: take hints -> pre-post recvs; poll futures ->
@@ -443,6 +469,15 @@ class LwdCloudWorker(LwdWorkerBase):
             "attached" if any(mq is not None for mq in self._irecv_hint_mqs.values()) else "none",
         )
         while not self._lwd_early_recv_stop.is_set():
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    state=(
+                        f"pending={len(self._early_recv_pending)} "
+                        f"inflight={len(self._early_recv_futures)} "
+                        f"failed={len(self._early_recv_failed_connections)}"
+                    ),
+                )
             # Per-iteration snapshot: runtime-added connections (C-4)
             # join the loop on the next tick. tuple(dict.items())
             # completes in C — a Python-level iteration would raise on
@@ -510,6 +545,7 @@ class LwdCloudWorker(LwdWorkerBase):
         for key in list(self._early_recv_pending):
             if key[0] == connection:
                 self._early_recv_pending.pop(key, None)
+        self._early_recv_report_pending = [item for item in self._early_recv_report_pending if item[0] != connection]
         self._early_recv_last_delivered.pop(connection, None)
 
     def drop_connection_early_recv(self, connection: ConnectionId) -> None:
@@ -610,6 +646,7 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Permanently isolate one failed peer and safely drain its receives."""
+        lwd_observability.request_snapshot(f"PRE_RECV_FAILURE connection={connection} seqno={seqno}")
         with self._early_recv_lock:
             if connection in self._early_recv_failed_connections:
                 return
@@ -677,7 +714,7 @@ class LwdCloudWorker(LwdWorkerBase):
         assert stager is not None
         numel = self._lwd_up_layout.numel(fields.num_tokens)
         stage_key = (fields.connection, fields.seqno)
-        recv_buffer, _slot = stager.allocate(stage_key, numel)
+        recv_buffer, slot = stager.allocate(stage_key, numel)
         segments = stager.plan_recv_segments(
             seqno=stage_key,
             numel=numel,
@@ -690,7 +727,7 @@ class LwdCloudWorker(LwdWorkerBase):
             refills=fields.refills,
             prefix_nonces=fields.prefix_nonces,
         )
-        request = self._lwd_build_up_recv_request(fields, recv_buffer, segments)
+        request = self._lwd_build_up_recv_request(fields, recv_buffer, segments, stager.allocation_event(slot))
         return lwd_get_data_plane().submit_recv(request)
 
     def _early_recv_quota(self, connections: list[ConnectionId]) -> int:
@@ -800,6 +837,12 @@ class LwdCloudWorker(LwdWorkerBase):
                 inflight,
                 queued,
             )
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    progress=True,
+                    state=f"SUBMIT connection={fields.connection} seqno={fields.seqno}",
+                )
 
     def _report_irecv_completions(self) -> None:
         """Publish each connection's contiguous completion prefix independently.
@@ -881,6 +924,12 @@ class LwdCloudWorker(LwdWorkerBase):
                 arrived,
                 backlog,
             )
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    progress=True,
+                    state=f"REPORT connection={connection} seqno={seqno}",
+                )
         # One flush per pass covers the whole pending FIFO in order: last
         # pass's leftovers, this pass's reports, and any error a fail path
         # queued during the loop above.
@@ -937,9 +986,7 @@ class LwdCloudWorker(LwdWorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        _t0 = time.monotonic()
         output = super().sample_tokens(grammar_output)
-        _t_sample = time.monotonic()
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The executor output thread harvests each
         # connection's device meta behind its per-step ready event, keeping
@@ -958,12 +1005,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
-                    lwd_logger.info(
-                        "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d numel=%d",
-                        connection,
-                        seqno,
-                        hidden.numel(),
-                    )
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
                             channel=LwdChannelType.DOWN,
@@ -985,15 +1026,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 carrier = (meta_dev, seg_lens_host, req_ids, hidden.numel(), seqno, connection)
                 carriers.append(carrier)
                 ready_events[connection] = ready_event
-                lwd_logger.info(
-                    "[Lwd][perf] cloud-step connection=%s seqno=%d sample=%.2f send=%.2f total=%.2fms rows=%d",
-                    connection,
-                    seqno,
-                    (_t_sample - _t0) * 1000,
-                    (time.monotonic() - _t_sample) * 1000,
-                    (time.monotonic() - _t0) * 1000,
-                    hidden.shape[0],
-                )
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers

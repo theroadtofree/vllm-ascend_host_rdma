@@ -38,3 +38,8 @@ class LwdEdgeModelRunner(LwdEdgeExecutionMixin, LwdBaseModelRunner):
     def load_model(self) -> None:
         super().load_model()
         self._load_lwd_edge_hash_tables()
+        from vllm_ascend.worker.lwd_debug.lwd_layer_trace import (
+            install_lwd_layer_trace,
+        )
+
+        install_lwd_layer_trace(self.get_model())

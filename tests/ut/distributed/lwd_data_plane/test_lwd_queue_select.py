@@ -20,7 +20,7 @@ from vllm_ascend.distributed.lwd_data_plane.host.lwd_host_transfer_queue import 
 )
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_queue import LwdTransferQueue
 
-HOST_QUEUE_MODULE = "vllm_ascend.distributed.lwd_data_plane.host.lwd_host_transfer_queue"
+HOST_QUEUE_MODULE = "vllm.distributed.lwd.host.lwd_host_transfer_queue"
 
 
 def test_device_transport_keeps_the_hccl_queue(monkeypatch) -> None:

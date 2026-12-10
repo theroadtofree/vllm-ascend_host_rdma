@@ -10,8 +10,9 @@ import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend"
-CACHE_PATH = ROOT / "worker/lwd_edge_model/lwd_edge_mm_cache.py"
-RUNNER_PATH = ROOT / "worker/lwd_edge_model/lwd_edge_execution.py"
+PUBLIC_EDGE = ROOT.parent.parent / "vllm" / "vllm" / "v1" / "worker" / "lwd_edge"
+CACHE_PATH = PUBLIC_EDGE / "lwd_edge_mm_cache.py"
+RUNNER_PATH = PUBLIC_EDGE / "lwd_edge_execution.py"
 
 
 def _load_class(path: Path, class_name: str, methods: set[str] | None = None) -> type:

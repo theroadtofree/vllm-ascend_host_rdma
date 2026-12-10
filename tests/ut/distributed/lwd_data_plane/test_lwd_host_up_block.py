@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[4] / "vllm_ascend"
-HOST = ROOT / "distributed" / "lwd_data_plane" / "host"
+HOST = ROOT.parent.parent / "vllm" / "vllm" / "distributed" / "lwd" / "host"
 
 
 def _load(path: Path, name: str):

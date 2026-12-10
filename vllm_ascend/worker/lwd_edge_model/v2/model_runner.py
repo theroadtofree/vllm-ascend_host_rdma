@@ -27,3 +27,10 @@ class LwdEdgeModelRunnerV2(LwdEdgeExecutionMixin, NPUModelRunner):
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         super().load_model(*args, **kwargs)
         self._load_lwd_edge_hash_tables()
+        from vllm_ascend.worker.lwd_debug.lwd_layer_trace import (
+            install_lwd_layer_trace,
+            lwd_layer_trace_enabled,
+        )
+
+        if lwd_layer_trace_enabled():
+            install_lwd_layer_trace(self.get_model())

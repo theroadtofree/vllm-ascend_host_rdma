@@ -60,7 +60,7 @@ class _FakeListener:
 
 
 class _FakeIo:
-    """Stands in for LwdNpuUcxChannelIo: records the handed-in config, the
+    """Stands in for LwdBaseUcxChannelIo: records the handed-in config, the
     registered peer-restart hooks and the forced teardowns; when serving
     on a shared listener, registers the token — what the real
     LwdUcxChannel.serve_via does at construction."""
@@ -110,6 +110,7 @@ def _reset_host_channel_state() -> Iterator[None]:
     lwd_host_channels._UCX_CHANNELS_INITIALIZED = False
     lwd_host_channels._CACHED_PLAN = None
     lwd_host_channels._ALLOCATED_MB = 0
+    lwd_host_channels._peer_restart_handler = None
 
 
 def _cloud_share_topology(*, sidecar: bool = False) -> LwdTopology:
@@ -274,13 +275,8 @@ def _host_bootstrap(monkeypatch) -> None:
     monkeypatch.setattr(lwd_host_channels, "_UCX_LISTENERS", {})
     monkeypatch.setattr(lwd_host_channels, "_UCX_CHANNELS_INITIALIZED", False)
     monkeypatch.setattr(lwd_host_channels, "LwdUcxListener", _Listener)
-    monkeypatch.setattr(lwd_host_channels, "LwdNpuUcxChannelIo", _Io)
-    monkeypatch.setattr(
-        lwd_host_channels.torch,
-        "npu",
-        SimpleNamespace(Stream=lambda **_: object()),
-        raising=False,
-    )
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _Io)
+    monkeypatch.setattr(lwd_host_channels.torch, "Stream", lambda **_: object())
     monkeypatch.setattr(lwd_host_channels, "_resolve_up_block_mb", lambda: 8)
     monkeypatch.setattr(
         lwd_host_channels,
@@ -293,7 +289,10 @@ def _init(monkeypatch, config: LwdConfig, *, dp_identity: tuple[int, int] = (0, 
     monkeypatch.setattr(
         lwd_host_channels,
         "get_current_vllm_config",
-        lambda: SimpleNamespace(lwd_config=config),
+        lambda: SimpleNamespace(
+            lwd_config=config,
+            device_config=SimpleNamespace(device="npu"),
+        ),
     )
     monkeypatch.setattr(lwd_host_channels, "_my_dp_identity", lambda: dp_identity)
     lwd_host_channels.lwd_init_host_channels()
@@ -375,18 +374,14 @@ def _run_init(
             connections=connections,
         ),
         parallel_config=SimpleNamespace(data_parallel_rank=dp_rank),
+        device_config=SimpleNamespace(device="npu"),
     )
     monkeypatch.setattr(lwd_host_channels, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(lwd_host_channels, "get_tensor_model_parallel_rank", lambda: tp_rank)
     monkeypatch.setattr(lwd_host_channels, "_resolve_up_block_mb", lambda: 32)
     monkeypatch.setattr(lwd_host_channels, "LwdUcxListener", fake_listener)
-    monkeypatch.setattr(lwd_host_channels, "LwdNpuUcxChannelIo", _FakeIo)
-    monkeypatch.setattr(
-        lwd_host_channels.torch,
-        "npu",
-        SimpleNamespace(Stream=lambda priority=-1: object()),
-        raising=False,
-    )
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _FakeIo)
+    monkeypatch.setattr(lwd_host_channels.torch, "Stream", lambda **_: object())
     lwd_host_channels.lwd_init_host_channels()
     return made_listeners
 
@@ -471,18 +466,15 @@ def test_peer_restart_registration_wires_resets_and_ledger(monkeypatch: pytest.M
     """One peer restart: every IO re-baselines its own FIFO; the cloud's UP
     recv IO (the ledger's owner) additionally drops its connection's
     early-recv ledger, so one restart fires the drop exactly once."""
-    from vllm_ascend.distributed.lwd_data_plane import lwd_data_plane as plane_module
-    from vllm_ascend.worker.lwd_cloud_model import lwd_cloud_worker
-
     resets: list[tuple[object, object, str]] = []
     ledger_drops: list[object] = []
 
-    class _FakePlane:
-        def reset_channel_seqno(self, connection, channel, op) -> None:  # noqa: ANN001
-            resets.append((connection, channel, op))
+    def reset_peer(connection, channel, op, drop_early_recv) -> None:  # noqa: ANN001
+        resets.append((connection, channel, op))
+        if drop_early_recv:
+            ledger_drops.append(connection)
 
-    monkeypatch.setattr(plane_module, "lwd_get_data_plane", lambda: _FakePlane())
-    monkeypatch.setattr(lwd_cloud_worker, "drop_endpoint_early_recv", ledger_drops.append)
+    lwd_host_channels.lwd_set_peer_restart_handler(reset_peer)
     _run_init(monkeypatch, _cloud_share_topology(), role="cloud", instance_id=0)
     ios = lwd_host_channels._UCX_IOS
     assert all(len(io.peer_restart_cbs) == 1 for io in ios.values())
@@ -743,7 +735,7 @@ def test_runtime_add_cloud_retries_after_down_failure_without_duplicate_tokens(
     connection = _runtime_add_cloud_connection()
     up_token = lwd_host_channels._link_token(1, 0, 0, UP)
     down_token = lwd_host_channels._link_token(1, 0, 0, DOWN)
-    monkeypatch.setattr(lwd_host_channels, "LwdNpuUcxChannelIo", _FailingOnDown)
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _FailingOnDown)
 
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is False
     assert up_token not in listener._routes
@@ -752,7 +744,7 @@ def test_runtime_add_cloud_retries_after_down_failure_without_duplicate_tokens(
     assert len(lwd_host_channels._UCX_IOS) == 2
     assert lwd_host_channels._ALLOCATED_MB == 4 * (32 + 32)
 
-    monkeypatch.setattr(lwd_host_channels, "LwdNpuUcxChannelIo", _FakeIo)
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _FakeIo)
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
     ios = lwd_host_channels._UCX_IOS
     assert listener._routes[up_token] is ios[(1, 0, 0, UP, "recv")]
@@ -779,7 +771,7 @@ def test_runtime_add_rolls_back_a_partial_build(
             super().__init__(channel, stream, config)
 
     _run_edge_init_with_pair_zero_only(monkeypatch)
-    monkeypatch.setattr(lwd_host_channels, "LwdNpuUcxChannelIo", _FailingOnDown)
+    monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _FailingOnDown)
     assert lwd_host_channels.lwd_add_runtime_connection(_runtime_add_connection()) is False
     assert (1, 1, 0, UP, "send") not in lwd_host_channels._UCX_IOS
     assert len(lwd_host_channels._UCX_IOS) == 2

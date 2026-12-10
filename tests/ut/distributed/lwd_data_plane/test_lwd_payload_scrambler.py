@@ -33,8 +33,7 @@ from pathlib import Path
 
 import pytest
 import torch
-
-from vllm_ascend.distributed.lwd_data_plane import lwd_payload_scrambler as ps
+from vllm.distributed.lwd import lwd_payload_scrambler as ps
 
 _FACTORS = {
     "device_id": "ECPAIR-SN-8A3F91",
@@ -92,7 +91,7 @@ def test_seed_survives_hash_randomisation():
             env={**os.environ, "PYTHONHASHSEED": hashseed},
         )
         assert result.returncode == 0, result.stderr
-        seen.add(result.stdout.strip())
+        seen.add(result.stdout.strip().splitlines()[-1])
     assert seen == {str(_seed())}
 
 

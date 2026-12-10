@@ -6,6 +6,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId, LwdChannelType
+from vllm_ascend.worker.lwd_base_model import lwd_worker_base
 from vllm_ascend.worker.lwd_cloud_model import lwd_cloud_worker
 from vllm_ascend.worker.lwd_cloud_model.lwd_cloud_worker import LwdCloudWorker
 
@@ -75,6 +76,27 @@ def test_drop_waits_for_inflight_submission_reservation() -> None:
     worker._lwd_stager.abandon_connection.assert_not_called()
     assert (CONNECTION_B, UP, 12) in worker._early_recv_reserved
     assert worker._early_recv_dropping == {CONNECTION_B}
+
+
+def test_worker_restart_handler_resets_queue_and_early_recv(monkeypatch) -> None:
+    worker = object.__new__(LwdCloudWorker)
+    resets = []
+    drops = []
+    monkeypatch.setattr(
+        lwd_worker_base,
+        "lwd_get_data_plane",
+        lambda: MagicMock(reset_channel_seqno=lambda *args: resets.append(args)),
+    )
+    monkeypatch.setattr(
+        lwd_cloud_worker,
+        "drop_endpoint_early_recv",
+        drops.append,
+    )
+
+    worker._reset_lwd_peer(CONNECTION_A, UP, "recv", True)
+
+    assert resets == [(CONNECTION_A, UP, "recv")]
+    assert drops == [CONNECTION_A]
 
 
 def test_module_hook_without_an_endpoint_worker_logs_and_continues(monkeypatch) -> None:  # noqa: ANN001

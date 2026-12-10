@@ -111,6 +111,7 @@ def load_worker_methods():
         "_lwd_up_post_recvs",
         "_lwd_cloud_flush_finished",
         "lwd_attach_runtime_connection_mqs",
+        "lwd_reset_peer_connection",
     }
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
     cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
@@ -323,6 +324,35 @@ def test_host_stager_init_uses_scheduler_token_capacity(worker) -> None:
     assert worker._early_recv_max_inflight == 2
     assert worker._lwd_stager.slots == 2
     assert worker._lwd_stager.max_numel == 7 * (4 + 4 * 2 * 3)
+
+
+def test_prefill_slot_keeps_allocation_event_until_staged(worker, monkeypatch):
+    stager = host_stage.LwdHostStager(device="npu:0", slots=1, empty_factory=FakeBuffer)
+    worker._lwd_stager = stager
+    device = NS(type="npu")
+    stream = mock.Mock()
+    first, grown = object(), object()
+    stream.record_event.side_effect = [first, grown]
+
+    def allocate_buffer(numel, **kwargs):
+        buffer = FakeBuffer(numel)
+        buffer.device = device
+        return buffer
+
+    current_stream = mock.Mock(return_value=stream)
+    torch_stub = NS(empty=allocate_buffer, bfloat16="bf16", npu=NS(current_stream=current_stream))
+    monkeypatch.setitem(sys.modules, "torch", torch_stub)
+    # Planning can be abandoned before the UCX callback ever sees the event.
+    key = (OTHER_CONNECTION, 0)
+    stager.allocate(key, 4)
+    stager.abandon(key)
+    for seqno, rows, expected_event in [(0, 1, first), (1, 1, None), (2, 2, grown)]:
+        start_early_irecv(worker, make_hint(seqno, [f"r{seqno}"], [rows], [0], [rows]))
+        assert worker._data_plane.requests[-1].recv_buffer_ready_event is expected_event
+        worker._report_irecv_completions()
+
+    assert current_stream.call_args_list == [mock.call(device), mock.call(device)]
+    assert stream.record_event.call_count == 2
 
 
 def test_completion_reports_cumulative_rows_and_releases_device(worker) -> None:
@@ -882,3 +912,35 @@ def test_runtime_attach_connection_mqs_uses_zero_arg_report_factory(worker, monk
     assert report_calls == [()]
     assert worker.lwd_attach_runtime_connection_mqs(OTHER_CONNECTION, "hint-handle") == "done-handle"
     assert report_calls == [()]
+
+
+def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An idle edge restart must clear the completed old stream before a new seqno 0."""
+    start_early_irecv(worker, make_hint(0, ["old"], [2], [0], [2]))
+    worker._report_irecv_completions()
+    assert worker._early_recv_last_delivered[DEFAULT_CONNECTION] == 0
+
+    resets = []
+    host_channels = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels")
+    host_channels.lwd_reset_peer_connection = lambda connection: resets.append(connection)
+    host_package = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.host")
+    host_package.__path__ = []
+    host_package.lwd_host_channels = host_channels
+    monkeypatch.setitem(sys.modules, host_package.__name__, host_package)
+    monkeypatch.setitem(sys.modules, host_channels.__name__, host_channels)
+
+    worker._early_recv_report_pending = [(DEFAULT_CONNECTION, 0, "old-report")]
+    assert worker.lwd_reset_peer_connection(OTHER_CONNECTION) is None
+    assert resets == []
+    assert worker.lwd_reset_peer_connection(DEFAULT_CONNECTION) is True
+    assert worker._early_recv_report_pending == []
+    worker._report_irecv_completions()
+    start_early_irecv(worker, make_hint(0, ["new"], [2], [0], [2]))
+    worker._report_irecv_completions()
+
+    assert resets == [DEFAULT_CONNECTION]
+    assert len(worker._data_plane.requests) == 2
+    assert worker._irecv_done_mqs[DEFAULT_CONNECTION].items[-1] == (
+        (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 0),
+        [("new", 2)],
+    )

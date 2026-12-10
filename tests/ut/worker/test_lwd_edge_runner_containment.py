@@ -8,6 +8,7 @@ from collections import deque
 
 import pytest
 from vllm.config.lwd.topology import LwdConnectionId
+from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdHostDoneEvent
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_future import LwdTransferFuture
@@ -59,6 +60,9 @@ def test_successful_pops_still_advance_the_watermark() -> None:
     # Not done: the prefix does not advance.
     runner._lwd_pop_completed_up_sends()
     assert runner._lwd_up_send_watermarks == {}
+    event = LwdHostDoneEvent()
+    event.set()
+    future._bind(handles=[], done_event=event)
     future._finalize()
     runner._lwd_pop_completed_up_sends()
     assert runner._lwd_up_send_watermarks[CONNECTION] == 3
@@ -69,8 +73,9 @@ def test_device_comm_keeps_the_engine_death_semantics() -> None:
     ORIGINAL exception untouched (the engine dies), never the contained
     LwdTransferFailedError."""
     runner = _runner({CONNECTION: deque([(5, _failed_future(5))])}, host_comm=False)
-    with pytest.raises(RuntimeError, match="transport died on seqno 5"):
+    with pytest.raises(RuntimeError, match="lwd-comm op failed") as raised:
         runner._lwd_pop_completed_up_sends()
+    assert str(raised.value.__cause__) == "transport died on seqno 5"
     # The watermark settle already ran (moot: the engine dies right
     # after), matching the host branch's bookkeeping shape.
     assert runner._lwd_up_send_watermarks[CONNECTION] == 5

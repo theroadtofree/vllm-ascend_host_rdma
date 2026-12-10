@@ -58,6 +58,7 @@ def _make_runner() -> LwdEdgeModelRunner:
     runner = LwdEdgeModelRunner.__new__(LwdEdgeModelRunner)
     runner._lwd_up_send_inflight = {}
     runner._lwd_up_send_watermarks = {}
+    runner._lwd_host_comm = False
     return runner
 
 
@@ -145,7 +146,7 @@ def test_worker_step_without_compute_returns_all_dp_watermarks(lwd_batch: object
     worker.comm_service.poll_completions.assert_called_once_with()
 
 
-def test_send_error_does_not_pop_or_advance_watermark() -> None:
+def test_send_error_settles_watermark_before_propagating() -> None:
     runner = _make_runner()
     future = _FakeFuture(completed=True, error=RuntimeError("send failed"))
     _add_send(runner, DP0, 0, future)
@@ -153,5 +154,5 @@ def test_send_error_does_not_pop_or_advance_watermark() -> None:
     with pytest.raises(RuntimeError, match="send failed"):
         runner._lwd_watermarked_output(DP0)
 
-    assert runner._lwd_up_send_watermarks == {}
-    assert [seqno for seqno, _ in runner._lwd_up_send_inflight[DP0]] == [0]
+    assert runner._lwd_up_send_watermarks == {DP0: 0}
+    assert not runner._lwd_up_send_inflight[DP0]

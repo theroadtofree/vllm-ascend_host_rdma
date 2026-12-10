@@ -142,8 +142,10 @@ def test_external_slot_and_segmented_d2h_order(npu_runtime: _NpuRuntime) -> None
     slot = torch.arange(6)
     first_dst = _destination(npu_runtime, 2)
     second_dst = _destination(npu_runtime, 2)
+    allocated = npu_runtime.create_event()
     request = _request(
         recv_buffer=slot,
+        recv_buffer_ready_event=allocated,
         stage_segments=[(first_dst, 1, 2), (second_dst, 4, 2)],
     )
 
@@ -153,7 +155,9 @@ def test_external_slot_and_segmented_d2h_order(npu_runtime: _NpuRuntime) -> None
     copies = [operation for operation in npu_runtime.operations if operation[0] == "copy"]
     assert [operation[2].tolist() for operation in copies] == [[1, 2], [4, 5]]
     assert all(operation[3] is True for operation in copies)
+    assert npu_runtime.channel_stream.waits == [allocated]
     assert [operation[0] for operation in npu_runtime.operations] == [
+        "recv_wait",
         "recv",
         "hccl_wait",
         "record",
@@ -173,7 +177,7 @@ def test_d2h_waits_for_post_descramble_event(
     npu_runtime: _NpuRuntime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_ascend.distributed.lwd_data_plane import lwd_payload_scrambler as scrambler_module
+    from vllm.distributed.lwd import lwd_payload_scrambler as scrambler_module
 
     scrambler = MagicMock()
     scrambler.descramble.side_effect = lambda tensor, seed: npu_runtime.operations.append(("descramble", seed))
@@ -217,6 +221,33 @@ def test_next_recv_waits_for_hccl_not_staging(npu_runtime: _NpuRuntime) -> None:
 
     assert npu_runtime.channel_stream.waits == [first._done_event]
     assert first._staged_event not in npu_runtime.channel_stream.waits
+
+
+def test_normal_recv_preserves_direct_future_construction(
+    npu_runtime: _NpuRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Posted counting must not turn a normal future into a deferred bind."""
+    bind_calls: list[LwdTransferFuture] = []
+    original_bind = LwdTransferFuture._bind
+
+    def record_bind(future: LwdTransferFuture, **kwargs: Any) -> None:
+        bind_calls.append(future)
+        original_bind(future, **kwargs)
+
+    counts: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(LwdTransferFuture, "_bind", record_bind)
+    monkeypatch.setattr(
+        queue_module.lwd_observability,
+        "count",
+        lambda *args: counts.append(args),
+    )
+
+    future = _queue().submit(_request(recv_buffer=torch.arange(6)))
+
+    assert bind_calls == []
+    assert future._done_event is not None
+    assert [(call[1], call[2]) for call in counts] == [("DOWN", "RECV_POSTED")]
 
 
 def test_deferred_future_binds_staged_event(npu_runtime: _NpuRuntime) -> None:

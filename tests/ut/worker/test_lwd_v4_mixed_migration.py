@@ -623,6 +623,7 @@ class TestMixedInjection(unittest.TestCase):
 
         self.h2d_stream = NS(wait_event=lambda event: events.append(("h2d_wait", event)))
         self.compute_stream = NS(
+            record_event=Mock(return_value=Event()),
             wait_event=lambda event: events.append(("compute_wait", event)),
             synchronize=lambda: None,
         )
@@ -630,7 +631,7 @@ class TestMixedInjection(unittest.TestCase):
             Stream=lambda: self.h2d_stream,
             stream=lambda stream: nullcontext(),
             Event=Event,
-            current_stream=lambda: self.compute_stream,
+            current_stream=lambda device=None: self.compute_stream,
         )
         parallel = NS(get_tp_group=lambda: tp_group or NS(world_size=1))
         self.runner._fake_tp_group = tp_group or NS(world_size=1)
@@ -707,16 +708,30 @@ class TestMixedInjection(unittest.TestCase):
 
     def test_h2d_ready_precedes_compute_and_used_follows_injection(self):
         self.inject()
-        self.assertEqual([event[0] for event in self.npu_events], ["record", "compute_wait", "record"])
-        ready = self.npu_events[0][1]
+        self.compute_stream.record_event.assert_called_once_with()
+        self.assertEqual([event[0] for event in self.npu_events], ["h2d_wait", "record", "compute_wait", "record"])
+        self.assertIs(self.npu_events[0][1], self.compute_stream.record_event.return_value)
+        ready = self.npu_events[1][1]
         self.assertIs(ready.stream, self.h2d_stream)
-        self.assertIs(self.npu_events[1][1], ready)
-        self.assertIs(self.runner._lwd_win_used_ev[0], self.npu_events[2][1])
+        self.assertIs(self.npu_events[2][1], ready)
+        self.assertIs(self.runner._lwd_win_used_ev[0], self.npu_events[3][1])
 
-    def test_device_windows_rotate(self):
-        first, first_idx = self.runner._lwd_window_device(self.expected_payload.numel())
-        _, second_idx = self.runner._lwd_window_device(self.expected_payload.numel())
-        third, third_idx = self.runner._lwd_window_device(self.expected_payload.numel())
+    def test_device_windows_rotate_and_fence_new_storage(self):
+        stream = Mock()
+        initial, extra, resized = Mock(), Mock(), Mock()
+        stream.record_event.side_effect = [initial, extra, resized]
+        current_stream = Mock(return_value=stream)
+        with patch.object(torch, "npu", NS(current_stream=current_stream), create=True):
+            size = self.expected_payload.numel()
+            first, first_idx = self.runner._lwd_window_device(size)
+            _, second_idx = self.runner._lwd_window_device(size)
+            third, third_idx = self.runner._lwd_window_device(size)
+            self.assertEqual(self.runner._lwd_win_used_ev, [initial, initial])
+            self.runner._lwd_window_device(size, min_depth=3)
+            self.assertEqual(self.runner._lwd_win_used_ev, [initial, initial, extra])
+            self.runner._lwd_window_device(self.runner._lwd_win_dev[0].numel() + 1)
+            self.assertEqual(self.runner._lwd_win_used_ev, [resized, resized])
+        self.assertEqual(stream.record_event.call_count, 3)
         self.assertEqual((first_idx, second_idx, third_idx), (0, 1, 0))
         self.assertEqual(first.data_ptr(), third.data_ptr())
 
