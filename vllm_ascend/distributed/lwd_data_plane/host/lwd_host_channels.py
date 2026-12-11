@@ -12,6 +12,7 @@ from vllm.distributed.lwd.host.lwd_host_channels import (
     lwd_host_has_io,
     lwd_init_host_channels,
     lwd_reset_peer_connection,
+    lwd_retire_cloud_connection,
     lwd_set_peer_restart_handler,
     lwd_warm_up_host_channels,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "lwd_host_has_io",
     "lwd_init_host_channels",
     "lwd_reset_peer_connection",
+    "lwd_retire_cloud_connection",
     "lwd_set_peer_restart_handler",
     "lwd_warm_up_host_channels",
 ]

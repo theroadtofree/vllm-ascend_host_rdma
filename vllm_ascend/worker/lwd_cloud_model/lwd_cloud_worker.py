@@ -427,6 +427,39 @@ class LwdCloudWorker(LwdWorkerBase):
                 )
         return result
 
+    def lwd_retire_runtime_connection(self, conn: Any) -> bool | None:
+        """Kill-first scale-in: the removal twin of
+        ``lwd_build_runtime_connection`` — drop the connection's state on
+        EVERY TP rank (the runner resolves requests through
+        ``_lwd_connections``/``_lwd_up_src_ranks`` on every rank), then
+        the endpoint Worker retires its UCX serve pair and the early-recv
+        half. The EngineCore calls this via ``collective_rpc`` like the
+        build; the same trichotomy returns: None ``not my job`` (another
+        DP rank / a non-endpoint Worker), True (the endpoint retired its
+        IOs), False (the endpoint held none). Idempotent."""
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        connection_id = conn.connection_id
+        if connection_id.dp_idx != self._lwd_dp_idx:
+            # Another DP rank's connection: only the connection's own DP
+            # engine may retire it (the same guard the build applies).
+            return None
+        if connection_id in self._lwd_connections:
+            self._lwd_connections = tuple(
+                candidate
+                for candidate in self._lwd_connections
+                if candidate != connection_id
+            )
+        if hasattr(self, "_lwd_up_src_ranks"):
+            self._lwd_up_src_ranks.pop(connection_id, None)
+        if not lwd_host_channels.lwd_host_has_io():
+            return None  # not the endpoint Worker; state already removed
+        # The early-recv ledger and the per-connection MQs invalidate now;
+        # the physical receive cleanup drains on the early-recv thread —
+        # the same deferred path a peer-restart reset takes.
+        self.drop_connection_early_recv(connection_id)
+        return lwd_host_channels.lwd_retire_cloud_connection(conn)
+
     def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
         """Reset an idle sidecar connection after its edge re-registers.
 
