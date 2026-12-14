@@ -134,6 +134,11 @@ class LwdNpuSockChannelIoConfig:
     traffic_class: int | None = None
     sl: int | None = None
     submit_wait_ready_s: float = 5.0
+    extra_ports: int = 0
+    """Serve side only: count of extra consecutive listening ports
+    (port+1 .. port+N) bound as MPTCP subflow landing listeners
+    (topology: deployment.data_plane_host.mptcp_extra_ports). 0 (default)
+    keeps the historical single-port behaviour."""
 
 
 class LwdNpuSockChannelIo:
@@ -174,7 +179,11 @@ class LwdNpuSockChannelIo:
             traffic_class=config.traffic_class,
         )
         self._ch = open_sock_channel(
-            cfg, serve=config.serve, host=config.host, port=config.port
+            cfg,
+            serve=config.serve,
+            host=config.host,
+            port=config.port,
+            extra_ports=config.extra_ports if config.serve else 0,
         )
         self._submit_wait_ready_s = config.submit_wait_ready_s
         # Recv-block recycling: the wire hands landed blocks to the H2D

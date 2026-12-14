@@ -168,6 +168,59 @@ def test_token_mismatch_never_becomes_ready() -> None:
         server.close()
 
 
+def test_extra_ports_bind_and_reject_strays() -> None:
+    """MPTCP subflow landing ports: extra listeners bind, an
+    application-level stray connect on them is rejected (never adopted),
+    and the main link on the base port is unaffected. (Real MP_JOINs are
+    kernel-consumed before accept, so a plain connect here is the stray
+    path.)"""
+    import socket as _socket
+
+    port = _free_port()
+    token = 0x7EC7
+    server = SockChannel(SockConfig(block_mb=1, token=token), name=f"srv:{port}")
+    server.serve_start("127.0.0.1", port, extra_ports=2)
+    client = SockChannel(SockConfig(block_mb=1, token=token), name=f"cli:{port}")
+    client.connect_start("127.0.0.1", port)
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+
+        # Both extra ports accept a TCP connect and then reject the SK1
+        # handshake (no token routed there): the stray must be closed by
+        # the listener, not hang forever.
+        for offset in (1, 2):
+            stray = _socket.create_connection(("127.0.0.1", port + offset), timeout=5.0)
+            stray.sendall(b"\x00" * 30)  # junk handshake
+            stray.settimeout(5.0)
+            try:
+                data = stray.recv(1)
+            except _socket.timeout:
+                data = b"hang"
+            assert data == b"", f"extra port {port + offset} did not reject"
+            stray.close()
+
+        # The main link still moves frames on the base port.
+        sink = _Collector()
+        server.recv(token, sink)
+        blk = client.acquire_block()
+        blk.buf[:5] = b"still"
+        sent = _Collector()
+        client.send(token, blk, 5, sent)
+        assert sent.event.wait(5.0)
+        assert sink.event.wait(5.0)
+        assert bytes(sink.op.frame) == b"still"
+        server.release_block(sink.op.block)
+    finally:
+        client.close()
+        server.close()
+    # After close, the registry releases the extra listeners (rebinding
+    # the same ports must succeed).
+    fresh = _socket.socket()
+    fresh.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    fresh.bind(("127.0.0.1", port + 1))
+    fresh.close()
+
+
 def test_peer_restart_fires_on_new_process_session() -> None:
     """UHC1 semantics: the session fingerprint identifies the peer PROCESS,
     not the link. A link flap and reconnect keeps the session (no restart

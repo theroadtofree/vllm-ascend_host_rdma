@@ -356,6 +356,26 @@ class SockListener:
                 )
                 self._accept_thread.start()
 
+    def attach_idle(self) -> None:
+        """Ref-counted attach WITHOUT routing any token.
+
+        The listener exists only for the kernel to land MPTCP MP_JOIN
+        subflows: joins are kernel-consumed during the TCP handshake and
+        never queue to accept. Any application-level stray connect falls
+        through _route's unregistered-token rejection, exactly like a
+        stray on the main port. The peer's subflow/endpoint config (run
+        in the containers) points the extra subflows at these ports.
+        """
+        with self._REG_LOCK:
+            self._refs += 1
+            if self._accept_thread is None:
+                self._accept_thread = threading.Thread(
+                    target=self._accept_loop,
+                    name=f"lwd-sock-accept-{self._port}",
+                    daemon=True,
+                )
+                self._accept_thread.start()
+
     def detach(self) -> None:
         with self._REG_LOCK:
             self._refs -= 1
@@ -469,6 +489,7 @@ class SockChannel:
         self._auto_reconnect = True
         self._sup_thread: threading.Thread | None = None
         self._listener: SockListener | None = None
+        self._extra_listeners: list[SockListener] = []
         self._recv_threads: list[threading.Thread] = []
 
     # -- construction / roles ----------------------------------------- #
@@ -485,12 +506,20 @@ class SockChannel:
         )
         self._sup_thread.start()
 
-    def serve_start(self, host: str, port: int) -> None:
+    def serve_start(self, host: str, port: int, extra_ports: int = 0) -> None:
         """Serve side: attach to the shared listener; each accepted token
-        match adopts a fresh link."""
+        match adopts a fresh link. ``extra_ports`` binds additional
+        consecutive listeners (port+1 .. port+N) for MPTCP subflows to
+        land on -- kernel-consumed MP_JOINs, never application adopts;
+        0 (default) keeps the historical single-port behaviour."""
         listener = SockListener.get(host, port)
         listener.attach(self._cfg.token, self)
         self._listener = listener
+        self._extra_listeners: list[SockListener] = []
+        for offset in range(1, extra_ports + 1):
+            subflow_listener = SockListener.get(host, port + offset)
+            subflow_listener.attach_idle()
+            self._extra_listeners.append(subflow_listener)
 
     def _supervise(self, host: str, port: int) -> None:
         backoff = _RECONNECT_BACKOFF_S
@@ -746,6 +775,9 @@ class SockChannel:
         if self._listener is not None:
             self._listener.detach()
             self._listener = None
+        for subflow_listener in getattr(self, "_extra_listeners", ()):
+            subflow_listener.detach()
+        self._extra_listeners = []
         for t in list(self._recv_threads):
             t.join(timeout=timeout)
 
@@ -847,13 +879,15 @@ def open_sock_channel(
     serve: bool,
     host: str,
     port: int,
+    extra_ports: int = 0,
 ) -> SockChannel:
     """Factory mirroring open_transport's embedded mode: connect or serve,
-    background link building, non-blocking return."""
+    background link building, non-blocking return. ``extra_ports`` (serve
+    side only) binds port+1..port+N as MPTCP subflow landing listeners."""
     name = f"{port}" if serve else f"cli:{host}:{port}"
     ch = SockChannel(cfg, name=name)
     if serve:
-        ch.serve_start(host, port)
+        ch.serve_start(host, port, extra_ports=extra_ports)
     else:
         ch.connect_start(host, port)
     return ch

@@ -398,6 +398,11 @@ def lwd_init_host_channels() -> None:
                         ),
                         traffic_class=qos.traffic_class,
                         sl=qos.sl,
+                        # MPTCP subflow landing ports, serve (cloud) side
+                        # only; connect-side IOs ignore the value. The
+                        # helper returns the default block (0) when the
+                        # topology omits it.
+                        extra_ports=_host_plane().mptcp_extra_ports,
                     ),
                 )
             else:
