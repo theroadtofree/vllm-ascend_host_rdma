@@ -34,6 +34,7 @@ Block sizing comes from the topology (``deployment.data_plane_host``):
 from __future__ import annotations
 
 import hashlib
+import os
 from typing import Any
 
 import torch
@@ -50,6 +51,34 @@ from vllm_ascend.distributed.lwd_data_plane.host.ucx_io import (
     LwdNpuUcxChannelIoConfig,
 )
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import LwdChannelType
+
+# Host transport backend selection: "ucx" (default -- the RoCE/TCP UCX
+# family in vllm.v1.lwd_comm.data_comm) or "sock" (the plain-TCP
+# reimplementation in host/sock_channel.py + host/sock_io.py, which
+# imports nothing from the UCX family). Env-driven because the two
+# backends cannot interoperate (different handshake magic): BOTH peers
+# must select the same value, and a mismatch fails at the first handshake
+# instead of silently cross-wiring. The value is cached at first read;
+# it is a process-lifetime constant by construction.
+_HOST_TRANSPORT_VALUES = ("ucx", "sock")
+_CACHED_HOST_TRANSPORT: str | None = None
+
+
+def lwd_host_transport() -> str:
+    """The selected host data-plane backend ("ucx" | "sock")."""
+    global _CACHED_HOST_TRANSPORT
+    if _CACHED_HOST_TRANSPORT is None:
+        value = os.getenv("LWD_HOST_TRANSPORT", "ucx").strip().lower()
+        if value not in _HOST_TRANSPORT_VALUES:
+            raise RuntimeError(
+                f"[LWD] LWD_HOST_TRANSPORT must be one of "
+                f"{_HOST_TRANSPORT_VALUES}, got {value!r}"
+            )
+        logger.warning(
+            "[LWD] host data-plane transport=%s (LWD_HOST_TRANSPORT)", value
+        )
+        _CACHED_HOST_TRANSPORT = value
+    return _CACHED_HOST_TRANSPORT
 
 # (edge_id, cloud_id, dp_idx, channel, op) -> LwdNpuUcxChannelIo
 _UCX_IOS: dict[tuple[int, int, int, LwdChannelType, str], LwdNpuUcxChannelIo] = {}
@@ -301,8 +330,15 @@ def lwd_init_host_channels() -> None:
         # transport daemon (spawned on demand by ucx_port over the ctl
         # socket); the engine-side channels ATTACH there instead, so no
         # engine-side listener may be built (old-branch semantics).
+        # Sock backend: the cloud's shared listener lives in sock_channel's
+        # (addr, port) registry and is resolved at serve attach, so no ucx
+        # listener may be built for it.
         listener = None
-        if role == "cloud" and not _sidecar:
+        if (
+            role == "cloud"
+            and not _sidecar
+            and lwd_host_transport() == "ucx"
+        ):
             listener_key = (connection.cloud_id, connection.dp_idx)
             listener = _UCX_LISTENERS.get(listener_key)
             if listener is None:
@@ -325,23 +361,69 @@ def lwd_init_host_channels() -> None:
             else:
                 op = "recv" if channel is LwdChannelType.UP else "send"
                 serve = True
-            _UCX_IOS[(connection.edge_id, connection.cloud_id, connection.dp_idx, channel, op)] = LwdNpuUcxChannelIo(
-                channel,
-                torch.npu.Stream(priority=-1),
-                LwdNpuUcxChannelIoConfig(
-                    op=op,
-                    up_block_mb=up_block_mb,
-                    down_block_mb=down_block_mb,
-                    host=addr,
-                    port=port,
-                    serve=serve,
-                    token=_link_token(connection.edge_id, connection.cloud_id, connection.dp_idx, channel),
-                    listener=listener,
-                    transport_mode="daemon" if _sidecar else "embedded",
-                    traffic_class=qos.traffic_class,
-                    sl=qos.sl,
-                ),
-            )
+            if lwd_host_transport() == "sock":
+                # The fork point of the two host data-plane schemes:
+                # everything above this branch (queue, registry,
+                # watermarks, restart wiring) is backend-agnostic, and
+                # sock_channel/sock_io below it import nothing from the
+                # UCX family. The shared cloud listener is managed by
+                # sock_channel's registry, so the ucx listener argument is
+                # intentionally not forwarded. Sidecar/daemon mode is a
+                # UCX-only feature and fails fast here.
+                if _sidecar:
+                    raise RuntimeError(
+                        "[LWD] LWD_HOST_TRANSPORT=sock supports embedded "
+                        "deployment only (sidecar/daemon mode is UCX-only)"
+                    )
+                from vllm_ascend.distributed.lwd_data_plane.host.sock_io import (
+                    LwdNpuSockChannelIo,
+                    LwdNpuSockChannelIoConfig,
+                )
+
+                io = LwdNpuSockChannelIo(
+                    channel,
+                    torch.npu.Stream(priority=-1),
+                    LwdNpuSockChannelIoConfig(
+                        op=op,
+                        up_block_mb=up_block_mb,
+                        down_block_mb=down_block_mb,
+                        host=addr,
+                        port=port,
+                        serve=serve,
+                        token=_link_token(
+                            connection.edge_id,
+                            connection.cloud_id,
+                            connection.dp_idx,
+                            channel,
+                        ),
+                        traffic_class=qos.traffic_class,
+                        sl=qos.sl,
+                    ),
+                )
+            else:
+                io = LwdNpuUcxChannelIo(
+                    channel,
+                    torch.npu.Stream(priority=-1),
+                    LwdNpuUcxChannelIoConfig(
+                        op=op,
+                        up_block_mb=up_block_mb,
+                        down_block_mb=down_block_mb,
+                        host=addr,
+                        port=port,
+                        serve=serve,
+                        token=_link_token(
+                            connection.edge_id,
+                            connection.cloud_id,
+                            connection.dp_idx,
+                            channel,
+                        ),
+                        listener=listener,
+                        transport_mode="daemon" if _sidecar else "embedded",
+                        traffic_class=qos.traffic_class,
+                        sl=qos.sl,
+                    ),
+                )
+            _UCX_IOS[(connection.edge_id, connection.cloud_id, connection.dp_idx, channel, op)] = io
     # Listeners bind at construction; accept loops start only after every
     # channel has registered its token (LwdUcxListener.register rejects
     # duplicates, so registration order does not matter). Daemon mode has

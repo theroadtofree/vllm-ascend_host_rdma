@@ -18,6 +18,13 @@ def connection_from(metadata: Any) -> ConnectionId:
     return connection
 
 
+class LwdLinkError(ConnectionError):
+    """A transport link failure (peer restart or network outage) as opposed
+    to an application-level error. Consumers classify on this type: link
+    failures stay transient (the peer is coming back, no permanent marking),
+    while protocol violations and the like keep the failure path."""
+
+
 class LwdChannelType(enum.Enum):
     """The two physical data-plane channels, direction-only.
 
