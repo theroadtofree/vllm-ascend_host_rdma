@@ -270,27 +270,6 @@ def record_irecv_completions(
 
 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S = 10.0
 _EXPOSE_WIRE_DEVICE_PLANE_WARNED = False
-_MASK_RATIO_ENV = "VLLM_ASCEND_LWD_WIRE_MASK_RATIO"
-
-
-def _wire_mask_ratio() -> float:
-    """Masked share of in-flight receives, in [0, 1] (default 0 = expose
-    every receive, the full upper bound).  0.9 leaves 9 of every 10
-    receives overlapped exactly as in native operation and exposes the
-    tenth.  Read on the spot; invalid values raise -- the ratio steers
-    production latency, so a typo must fail as loudly as EXPOSE_WIRE's."""
-    raw = os.getenv(_MASK_RATIO_ENV, "0")
-    try:
-        ratio = float(raw)
-    except ValueError:
-        raise ValueError(
-            f"{_MASK_RATIO_ENV} must be a float in [0, 1], got {raw!r}"
-        ) from None
-    if not 0.0 <= ratio <= 1.0:
-        raise ValueError(
-            f"{_MASK_RATIO_ENV} must be a float in [0, 1], got {raw!r}"
-        )
-    return ratio
 
 
 def _wire_mask_sample(connection: ConnectionId, seqno: int | None) -> float:
@@ -320,7 +299,9 @@ def _wire_mask_sample(connection: ConnectionId, seqno: int | None) -> float:
     return h / 0x10000000000000000
 
 
-def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None:
+def wait_inflight_up_wire(
+    is_host: bool, mask_ratio: float, timeout_s: float | None = None
+) -> None:
     """Block this worker's execution until the exposed share of in-flight
     UP receives' host blocks is filled.
 
@@ -330,17 +311,19 @@ def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None
     unchanged -- only the exposed batches' execution serializes behind
     wire completion, putting the wire segment on the critical path as
     the upper-bound A/B against the wire-trace lines.
-    VLLM_ASCEND_LWD_WIRE_MASK_RATIO (default 0) samples the masked
-    share per receive; 1.0 degenerates to the fully native overlap.
-    The wait must run in the endpoint worker's process, the sole owner
-    of the comm thread, the transfer queues and the wire events: on a
-    multiproc executor the EngineCore process holds none of them, and
-    its request-path lwd_data_plane_comm() raises the current-config
-    AssertionError -- pass ``is_host`` from the constructor-held
-    topology instead, never derive the mode here.  The device plane
-    (is_host=False) no-ops with a one-time notice: wire and H2D are
-    fused there.  A timeout logs and releases the batch (the
-    connection-failure machinery owns the rest).
+    ``mask_ratio`` comes from ``deployment.data_plane_host.wire_mask_ratio``
+    in the topology YAML (validated at parse; 0 = full upper bound,
+    1.0 = fully native overlap) and is host-comm-only by construction:
+    the device plane must omit the whole block.  The wait must run in
+    the endpoint worker's process, the sole owner of the comm thread,
+    the transfer queues and the wire events: on a multiproc executor
+    the EngineCore process holds none of them, and its request-path
+    lwd_data_plane_comm() raises the current-config AssertionError --
+    pass ``is_host`` from the constructor-held topology instead, never
+    derive the mode here.  The device plane (is_host=False) no-ops with
+    a one-time notice: wire and H2D are fused there.  A timeout logs
+    and releases the batch (the connection-failure machinery owns the
+    rest).
     """
     global _EXPOSE_WIRE_DEVICE_PLANE_WARNED
     from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
@@ -370,7 +353,12 @@ def wait_inflight_up_wire(is_host: bool, timeout_s: float | None = None) -> None
                 _EXPOSE_WIRE_TIMEOUT_DEFAULT_S,
             )
             timeout_s = _EXPOSE_WIRE_TIMEOUT_DEFAULT_S
-    mask_ratio = _wire_mask_ratio()
+    if not 0.0 <= mask_ratio <= 1.0:
+        # The topology parse validates this; only a programmatic caller
+        # can bypass it, and it must fail as loudly as a bad YAML value.
+        raise ValueError(
+            f"wire_mask_ratio must be in [0, 1], got {mask_ratio!r}"
+        )
     if mask_ratio >= 1.0:
         # Every receive sampled into the masked share: fully native
         # overlap, nothing to enumerate and nothing to wait for.

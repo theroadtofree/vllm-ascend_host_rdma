@@ -91,6 +91,12 @@ class LwdCloudWorker(LwdWorkerBase):
         # workers, and outside the init context get_current_vllm_config()
         # raises (the 1120-3 AssertionError).
         self._lwd_is_host_comm = bool(lwd_config.topology.is_host_comm)
+        # EXPOSE_WIRE dial from the topology YAML (host-comm-only block;
+        # validated at parse -- absent block keeps the 0.0 full exposure).
+        host_plane = lwd_config.topology.deployment.data_plane_host
+        self._lwd_wire_mask_ratio = (
+            host_plane.wire_mask_ratio if host_plane is not None else 0.0
+        )
         self._lwd_dp_idx = self.vllm_config.parallel_config.data_parallel_index
         self._lwd_connections = tuple(
             connection.connection_id
@@ -199,7 +205,10 @@ class LwdCloudWorker(LwdWorkerBase):
             # lands the wire segment in the step's latency all the same:
             # this worker serializes batches, so the pipeline backs up
             # behind the wait.
-            wait_inflight_up_wire(is_host=self._lwd_is_host_comm)
+            wait_inflight_up_wire(
+                is_host=self._lwd_is_host_comm,
+                mask_ratio=self._lwd_wire_mask_ratio,
+            )
 
         # finished_req_ids releases runner and host-stage request state.
         if scheduler_output.finished_req_ids:
