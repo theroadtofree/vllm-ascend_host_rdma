@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""LWD plain-TCP wire transport (the "sock" backend of the host data plane).
+"""LWD sock wire transport (the "sock" backend of the host data plane).
 
 Standalone sibling of the UCX UHC1 family: same link model (one TCP socket
 per (connection, channel, op) direction -- the edge connects out, the cloud
-serves), the same 4-block pool as in-flight cap / backpressure, the same
-handshake identity check and the same peer-restart (session fingerprint) /
-reconnect semantics. It imports nothing from libucp or from
+serves; sockets are created MPTCP-first, falling back to plain TCP on
+kernels without it), the same 4-block pool as in-flight cap / backpressure,
+the same handshake identity check and the same peer-restart (session
+fingerprint) / reconnect semantics. It imports nothing from libucp or from
 vllm.v1.lwd_comm.data_comm; the two backends are selected per deployment
 (env LWD_HOST_TRANSPORT, wired in lwd_host_channels._build_connection_ios)
 and cannot interoperate (different handshake magic), so both peers must
@@ -116,7 +117,9 @@ def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
     TCP_NODELAY mirrors the UCX tcp transport default (Nagle off: decode
     frames are small and must not ride a coalescing window); keepalive
     gives the dead-peer verdict (idle 5s) that UCP_ERR_HANDLING_MODE_PEER
-    provided on the UCX path.
+    provided on the UCX path. Every option is best-effort: an MPTCP
+    meta-socket may reject a subflow-level knob on some kernels, and the
+    defaults are acceptable there.
     """
     try:
         fd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -128,7 +131,7 @@ def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
         if _TCP_KEEPCNT is not None:
             fd.setsockopt(socket.IPPROTO_TCP, _TCP_KEEPCNT, 3)
     except OSError:
-        pass  # non-Linux stacks: the defaults are acceptable
+        pass  # non-Linux stacks / MPTCP meta-sockets: defaults are fine
     if traffic_class is not None and _IP_TOS is not None:
         try:
             # DSCP rides the IP TOS field; RoCEv2's TC mapping is 6 bits << 2
@@ -137,6 +140,64 @@ def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
             )
         except OSError:
             pass
+
+
+# IPPROTO_MPTCP (IANA 262; Python 3.12 has no named constant) creates the
+# kernel MPTCP meta-socket. MPTCP's own semantics make preferring it safe:
+#  * a peer WITHOUT MPTCP support makes the kernel fall this connection
+#    back to ordinary TCP inside the handshake -- no wire change;
+#  * a kernel WITHOUT MPTCP (<5.6, or net.mptcp.enabled=0) refuses the
+#    creation itself (EPROTONOSUPPORT), which _wire_socket answers with a
+#    plain-TCP socket and a one-time log line;
+#  * MPTCP alone is NOT multi-stream: one initial subflow unless BOTH
+#    peers are MPTCP AND the path manager is configured
+#    ("ip mptcp endpoint add ... subflow" + "ip mptcp limits set subflows
+#    N"). The coupled congestion control (LIA/OLIA) also caps same-path
+#    aggregation at ~one flow: the wins are redundancy/failover and the
+#    OPTION to add subflows, not automatic Nx bandwidth.
+_IPPROTO_MPTCP = getattr(socket, "IPPROTO_MPTCP", 262)
+_WIRE_PROTO_MODE: str | None = None
+
+
+def _wire_socket(family: int = socket.AF_INET) -> socket.socket:
+    """One wire socket: MPTCP first, plain TCP when the kernel refuses."""
+    global _WIRE_PROTO_MODE
+    try:
+        fd = socket.socket(family, socket.SOCK_STREAM, _IPPROTO_MPTCP)
+        mode = "mptcp"
+    except OSError:
+        fd = socket.socket(family, socket.SOCK_STREAM)
+        mode = "tcp (mptcp unavailable)"
+    if _WIRE_PROTO_MODE != mode:
+        _WIRE_PROTO_MODE = mode
+        logger.info("[lwd-sock] wire protocol: %s", mode)
+    return fd
+
+
+def _wire_connect(address: tuple[str, int], timeout: float) -> socket.socket:
+    """socket.create_connection with the wire protocol: the stdlib helper
+    takes no proto argument, so resolve explicitly and create every
+    candidate through _wire_socket (same iterate-and-retry semantics)."""
+    host, port = address
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OSError(f"sock connect resolve {host}:{port} failed: {exc}") from exc
+    last_exc: OSError | None = None
+    for family, _type, _proto, _canon, sockaddr in infos:
+        fd = None
+        try:
+            fd = _wire_socket(family)
+            fd.settimeout(timeout)
+            fd.connect(sockaddr)
+            return fd
+        except OSError as exc:
+            last_exc = exc
+            if fd is not None:
+                fd.close()
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f"sock connect {host}:{port}: no address resolved")
 
 
 def _recv_exact(fd: socket.socket, n: int, *, what: str) -> bytearray:
@@ -264,7 +325,7 @@ class SockListener:
         self._srv: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stopped = False
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv = _wire_socket()
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((host, port))
         srv.listen(64)
@@ -440,7 +501,7 @@ class SockChannel:
                 # surface as a fast (logged) retry, not a 600s silent hang
                 # inside warmup's window. The handshake read below restores
                 # the full hs_timeout.
-                fd = socket.create_connection(
+                fd = _wire_connect(
                     (host, port), timeout=min(self._cfg.hs_timeout_s, 10.0)
                 )
                 _sock_tune(fd, self._cfg.traffic_class)
