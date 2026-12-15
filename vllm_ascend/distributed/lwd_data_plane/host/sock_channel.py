@@ -121,7 +121,7 @@ _PARITY_CTS_BIT = 1 << 62
 class _ParitySendState:
     """One queued parity-mode send, owned by the channel's parity loop."""
 
-    __slots__ = ("tag", "blk", "size", "cb", "sent", "hdr_sent", "awaiting_cts")
+    __slots__ = ("tag", "blk", "size", "cb", "sent", "hdr_bytes", "hdr_off", "awaiting_cts")
 
     def __init__(self, tag: int, blk: "SockBlock", size: int, cb: Any) -> None:
         self.tag = tag
@@ -129,7 +129,12 @@ class _ParitySendState:
         self.size = size
         self.cb = cb
         self.sent = 0
-        self.hdr_sent = False
+        # Partial-send-safe header: the non-blocking send may accept only a
+        # prefix of the 24 bytes; re-sending the WHOLE header after a
+        # partial accept would corrupt the peer's byte stream (the classic
+        # parity-loop race -- a partially-sent header must resume, not restart).
+        self.hdr_bytes = _FR_HDR.pack(_FR_MAGIC, _FR_HDR_SIZE, tag, size)
+        self.hdr_off = 0
         self.awaiting_cts = False
 
 
@@ -179,10 +184,12 @@ def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
         pass  # non-Linux stacks / MPTCP meta-sockets: defaults are fine
     if traffic_class is not None and _IP_TOS is not None:
         try:
-            # DSCP rides the IP TOS field; RoCEv2's TC mapping is 6 bits << 2
-            fd.setsockopt(
-                socket.IPPROTO_IP, _IP_TOS, (int(traffic_class) << 2) & 0xFF
-            )
+            # The configured traffic_class IS the final TOS byte (the
+            # DSCP<<2|ECN encoding, e.g. the host-plane default 138 = AF41 +
+            # ECT): pass it through as is, matching the UCX path's c_set_tos
+            # ("the configured value as is"). Shifting here marked AF11 +
+            # Not-ECT (0x28 from 138) and missed the switch's DSCP policy.
+            fd.setsockopt(socket.IPPROTO_IP, _IP_TOS, int(traffic_class) & 0xFF)
         except OSError:
             pass
 
@@ -971,22 +978,29 @@ class SockChannel:
                         f"parity CTS timeout on {self._name} tag={active.tag:#x}"
                     ))
                 return 0
-            if out:
-                # Control bytes still draining; the header must not
-                # interleave with them on the wire.
-                return 0
-            if not active.hdr_sent:
+            if active.hdr_off < len(active.hdr_bytes):
+                if out:
+                    # A frame's header may START only after the pending
+                    # control bytes drained: control frames interleave
+                    # BETWEEN frames, never inside one.
+                    return 0
                 try:
-                    n = fd.send(
-                        _FR_HDR.pack(_FR_MAGIC, _FR_HDR_SIZE, active.tag, active.size)
-                    )
+                    n = fd.send(active.hdr_bytes[active.hdr_off :])
                 except BlockingIOError:
                     return 0
                 except OSError as exc:
                     fail_link(exc)
-                if n == _FR_HDR_SIZE:
-                    active.hdr_sent = True
+                # Resume, never restart: a partial accept must continue from
+                # the offset, or the peer's stream gets header fragments plus
+                # a duplicate header and desyncs (seen as a flaky "bad sock
+                # frame magic" under bidirectional load).
+                active.hdr_off += n
                 return 1
+            # Payload: NO out-check here -- the header is on the wire, this
+            # frame must complete CONTIGUOUSLY. Flushing control bytes between
+            # a frame's header and payload made the peer consume them as
+            # payload (a 5-byte shift seen as "bad magic 00 00 18 40"); the
+            # pending control bytes flush at the next frame boundary instead.
             mv = active.blk.view(active.size)
             want = min(chunk, active.size - active.sent)
             try:
@@ -1110,14 +1124,23 @@ class SockChannel:
                         return
                 if out:
                     # Flush pending control bytes first (RTS/CTS): bounded
-                    # by send availability, never blocking the engine.
-                    try:
-                        n = fd.send(out)
-                    except BlockingIOError:
-                        n = 0
-                    except OSError as exc:
-                        fail_link(exc)
-                    del out[:n]
+                    # by send availability, never blocking the engine. Only
+                    # at a frame BOUNDARY: a frame whose header (or any
+                    # payload byte) is already on the wire must complete
+                    # contiguously -- flushing control bytes mid-frame made
+                    # the peer consume them as payload and desync.
+                    frame_started = (
+                        active is not None
+                        and (active.hdr_off > 0 or active.sent > 0)
+                    )
+                    if not frame_started:
+                        try:
+                            n = fd.send(out)
+                        except BlockingIOError:
+                            n = 0
+                        except OSError as exc:
+                            fail_link(exc)
+                        del out[:n]
                 # (4) bounded event budget: one TX unit and one RX unit
                 # per slot, at most _PARITY_MAX_POLL units per iteration.
                 events = 0
