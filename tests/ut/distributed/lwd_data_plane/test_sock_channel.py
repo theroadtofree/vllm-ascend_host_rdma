@@ -32,11 +32,20 @@ def _free_port() -> int:
     return port
 
 
-def _make_pair(token: int, block_mb: int = 1) -> tuple[SockChannel, SockChannel, int]:
+def _make_pair(
+    token: int,
+    block_mb: int = 1,
+    parity: bool = False,
+    parity_chunk: int | None = None,
+) -> tuple[SockChannel, SockChannel, int]:
     port = _free_port()
-    server = SockChannel(SockConfig(block_mb=block_mb, token=token), name=f"srv:{port}")
+    kwargs: dict = {"ucx_parity": parity}
+    if parity_chunk is not None:
+        kwargs["parity_chunk"] = parity_chunk
+    cfg = SockConfig(block_mb=block_mb, token=token, **kwargs)
+    server = SockChannel(cfg, name=f"srv:{port}")
     server.serve_start("127.0.0.1", port)
-    client = SockChannel(SockConfig(block_mb=block_mb, token=token), name=f"cli:{port}")
+    client = SockChannel(cfg, name=f"cli:{port}")
     client.connect_start("127.0.0.1", port)
     return server, client, port
 
@@ -299,6 +308,127 @@ def test_send_pool_recycles_across_many_frames() -> None:
         client.close()
         server.close()
 
+
+
+
+def test_parity_eager_roundtrip() -> None:
+    """Below one chunk: no RTS/CTS, one plain chunk, bounce copy still runs."""
+    server, client, _ = _make_pair(token=0x99A1, parity=True, parity_chunk=4096)
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+        sink = _Collector()
+        server.recv(42, sink)
+        blk = client.acquire_block()
+        blk.buf[:7] = b"eager!!"
+        sent = _Collector()
+        client.send(42, blk, 7, sent)
+        assert sent.event.wait(5.0), "eager send cb never fired"
+        assert sent.op.error is None
+        assert sink.event.wait(5.0), "eager frame never delivered"
+        assert sink.op.error is None
+        assert bytes(sink.op.frame) == b"eager!!"
+        server.release_block(sink.op.block)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_parity_rndv_chunked_roundtrip() -> None:
+    """Above one chunk: RTS/CTS exchange, chunked sends, rx bounce, and
+    the payload arrives byte-identical across chunk boundaries."""
+    server, client, _ = _make_pair(token=0x99A2, parity=True, parity_chunk=4096)
+    payload = bytes(range(256)) * 40  # 10240 bytes = 2.5 chunks
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+        sink = _Collector()
+        server.recv(7, sink)
+        blk = client.acquire_block()
+        blk.buf[: len(payload)] = payload
+        sent = _Collector()
+        client.send(7, blk, len(payload), sent)
+        assert sent.event.wait(10.0), "chunked send cb never fired"
+        assert sent.op.error is None
+        assert sink.event.wait(10.0), "chunked frame never delivered"
+        assert sink.op.error is None
+        assert bytes(sink.op.frame) == payload
+        server.release_block(sink.op.block)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_parity_discard_still_consumes_bytes() -> None:
+    """A skipped tag's chunked frame is drained through scratch; the next
+    frame lands intact."""
+    server, client, _ = _make_pair(token=0x99A3, parity=True, parity_chunk=4096)
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+        server.discard(5)
+        sink = _Collector()
+        server.recv(6, sink)
+        # Two frames back to back: the skipped one first (chunked), then
+        # a small one that must arrive after the drain.
+        blk5 = client.acquire_block()
+        blk5.buf[:100] = b"\x55" * 100
+        sent5 = _Collector()
+        client.send(5, blk5, 100, sent5)  # eager-size, drained by scratch
+        blk6 = client.acquire_block()
+        blk6.buf[:3] = b"ok!"
+        sent6 = _Collector()
+        client.send(6, blk6, 3, sent6)
+        assert sent5.event.wait(5.0) and sent5.op.error is None
+        assert sent6.event.wait(5.0) and sent6.op.error is None
+        assert sink.event.wait(5.0), "frame after discard never delivered"
+        assert sink.op.error is None
+        assert bytes(sink.op.frame) == b"ok!"
+        server.release_block(sink.op.block)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_parity_sequential_frames_and_bidirectional() -> None:
+    """Two frames queue behind the single active send (order preserved),
+    and the reverse direction carries data while the loop is chunking."""
+    server, client, _ = _make_pair(token=0x99A4, parity=True, parity_chunk=4096)
+    up_payload = bytes(range(256)) * 24  # 6144: chunked
+    try:
+        assert _wait_ready(server) and _wait_ready(client)
+        sink1 = _Collector()
+        sink2 = _Collector()
+        server.recv(1, sink1)
+        server.recv(2, sink2)
+        # Reverse direction concurrently: client <- server (DOWN shape).
+        down_sink = _Collector()
+        client.recv(9, down_sink)
+        dblk = server.acquire_block()
+        dblk.buf[:5] = b"down!"
+        down_sent = _Collector()
+        server.send(9, dblk, 5, down_sent)
+        # Two queued UP sends: the second waits for the first.
+        blk1 = client.acquire_block()
+        blk1.buf[: len(up_payload)] = up_payload
+        s1 = _Collector()
+        client.send(1, blk1, len(up_payload), s1)
+        blk2 = client.acquire_block()
+        blk2.buf[:4] = b"tail"
+        s2 = _Collector()
+        client.send(2, blk2, 4, s2)
+        assert s1.event.wait(10.0) and s1.op.error is None
+        assert s2.event.wait(10.0) and s2.op.error is None
+        assert sink1.event.wait(10.0) and sink1.op.error is None
+        assert sink2.event.wait(10.0) and sink2.op.error is None
+        assert bytes(sink1.op.frame) == up_payload
+        assert bytes(sink2.op.frame) == b"tail"
+        assert down_sent.event.wait(10.0) and down_sent.op.error is None
+        assert down_sink.event.wait(10.0) and down_sink.op.error is None
+        assert bytes(down_sink.op.frame) == b"down!"
+        server.release_block(sink1.op.block)
+        server.release_block(sink2.op.block)
+        client.release_block(down_sink.op.block)
+    finally:
+        client.close()
+        server.close()
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

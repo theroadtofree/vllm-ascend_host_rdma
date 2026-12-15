@@ -34,6 +34,7 @@ Behavioural deltas vs the UCX backend (documented, both are TCP-inherent):
 from __future__ import annotations
 
 import contextlib
+import os
 import queue
 import threading
 import time
@@ -45,6 +46,7 @@ import torch
 from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane.host.sock_channel import (
+    _PARITY_CHUNK_DEFAULT,
     SockConfig,
     SockFrameOp,
     open_sock_channel,
@@ -66,6 +68,33 @@ _RECONNECT_POLL_S = 0.05
 
 # Reserved tag for frames without a seqno (same role as ucx_io's).
 _NO_SEQNO_TAG = 1 << 60
+
+
+def _ucx_parity_envs() -> tuple[bool, int]:
+    """LWD_SOCK_UCX_PARITY (both peers, strictly '0'/'1') and the
+    calibration knob LWD_SOCK_UCX_PARITY_CHUNK (bytes, default 64KB) --
+    the chunk granularity of the parity engine's sends/receives. A
+    mismatch between peers fails at the first control frame's magic,
+    never silently cross-wires."""
+    raw = os.getenv("LWD_SOCK_UCX_PARITY", "0")
+    if raw not in ("0", "1"):
+        raise ValueError(f"LWD_SOCK_UCX_PARITY must be '0' or '1', got {raw!r}")
+    chunk_raw = os.getenv("LWD_SOCK_UCX_PARITY_CHUNK", "")
+    if not chunk_raw:
+        chunk = _PARITY_CHUNK_DEFAULT
+    else:
+        try:
+            chunk = int(chunk_raw)
+        except ValueError:
+            raise ValueError(
+                f"LWD_SOCK_UCX_PARITY_CHUNK must be an integer byte count, "
+                f"got {chunk_raw!r}"
+            ) from None
+    if chunk < 4096:
+        raise ValueError(
+            f"LWD_SOCK_UCX_PARITY_CHUNK must be >= 4096, got {chunk}"
+        )
+    return raw == "1", chunk
 
 
 def _wire_trace(
@@ -171,12 +200,21 @@ class LwdNpuSockChannelIo:
             raise RuntimeError(f"{self.tag}: {_block_env} must be positive, got {_block_mb}MiB")
         self._block_bytes = _block_mb << 20
         self._block_env = _block_env
+        parity, parity_chunk = _ucx_parity_envs()
+        if parity:
+            lwd_logger.info(
+                "[sock-io] ucx-parity mode on: chunk=%d (single-thread "
+                "engine, chunked sends, rx bounce, rndv handshake)",
+                parity_chunk,
+            )
         cfg = SockConfig(
             block_mb=self._block_bytes >> 20,
             n_blocks=SOCK_BLOCKS_PER_CHANNEL,
             token=config.token,
             hs_timeout_s=_HS_TIMEOUT_S,
             traffic_class=config.traffic_class,
+            ucx_parity=parity,
+            parity_chunk=parity_chunk,
         )
         self._ch = open_sock_channel(
             cfg,

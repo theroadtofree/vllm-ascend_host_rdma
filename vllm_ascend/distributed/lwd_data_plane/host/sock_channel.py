@@ -91,6 +91,47 @@ _TCP_KEEPINTVL = getattr(socket, "TCP_KEEPINTVL", None)
 _TCP_KEEPCNT = getattr(socket, "TCP_KEEPCNT", None)
 _IP_TOS = getattr(socket, "IP_TOS", None)
 
+# --- UCX-parity mode -----------------------------------------------------
+# Reproduces the four structural costs of the UCX-TCP engine inside this
+# backend, so a parity-mode single stream calibrates to UCX-TCP levels
+# (the calibration knob is the chunk size):
+#   (1) chunked sends: a frame's payload leaves in <= parity_chunk
+#       separate send() calls (per-chunk syscall). The wire byte stream
+#       itself is unchanged; the per-chunk on-wire header of UCT am is
+#       omitted (< 0.02% of a 64KB chunk).
+#   (2) receive bounce: every payload byte passes through a chunk-sized
+#       scratch buffer before the landing block (one extra copy), the
+#       UCT "receive copy-out buffer" + memcpy pattern.
+#   (3) rendezvous: frames above one chunk exchange an SKC1 RTS/CTS
+#       control frame pair before the data (one round trip plus
+#       accounting) -- UCP's software RNDV shape.
+#   (4) a single per-link thread drives BOTH directions in bounded
+#       event-budget iterations (MAX_POLL analogue): no dedicated
+#       blocking sender/recv threads, no send/receive parallelism.
+# The SKC1 control frames are a wire addition: BOTH peers must set the
+# mode (a parity sender to a fast-path receiver is rejected at the
+# first control frame's magic, never silently cross-wired).
+_PARITY_CHUNK_DEFAULT = 64 * 1024
+_PARITY_MAX_POLL = 32
+_PARITY_IDLE_SLEEP_S = 0.0005
+_PARITY_CTL_MAGIC = b"SKC1"
+_PARITY_CTS_BIT = 1 << 62
+
+
+class _ParitySendState:
+    """One queued parity-mode send, owned by the channel's parity loop."""
+
+    __slots__ = ("tag", "blk", "size", "cb", "sent", "hdr_sent", "awaiting_cts")
+
+    def __init__(self, tag: int, blk: "SockBlock", size: int, cb: Any) -> None:
+        self.tag = tag
+        self.blk = blk
+        self.size = size
+        self.cb = cb
+        self.sent = 0
+        self.hdr_sent = False
+        self.awaiting_cts = False
+
 
 @dataclass
 class SockConfig:
@@ -103,6 +144,10 @@ class SockConfig:
     token: int = 0
     hs_timeout_s: float = _HS_TIMEOUT_S
     traffic_class: int | None = None
+    # UCX-parity mode: chunk granularity is the calibration knob; the
+    # control-frame protocol (3) makes the mode a both-peers contract.
+    ucx_parity: bool = False
+    parity_chunk: int = _PARITY_CHUNK_DEFAULT
 
 
 def _pack_hs(session: int, token: int, block_bytes: int) -> bytes:
@@ -491,6 +536,12 @@ class SockChannel:
         self._listener: SockListener | None = None
         self._extra_listeners: list[SockListener] = []
         self._recv_threads: list[threading.Thread] = []
+        # UCX-parity mode: the send surface becomes a queue; the per-link
+        # parity loop chunks frames out and fires the completion callbacks
+        # on its own thread. None keeps the fast path's synchronous send.
+        self._parity_tx: queue.Queue | None = (
+            queue.Queue() if cfg.ucx_parity else None
+        )
 
     # -- construction / roles ----------------------------------------- #
     def connect_start(self, host: str, port: int, auto_reconnect: bool = True) -> None:
@@ -632,10 +683,21 @@ class SockChannel:
             for cb in list(self._restart_cbs):
                 cb()
         self._recv_threads = [t for t in self._recv_threads if t.is_alive()]
+        if self._cfg.ucx_parity:
+            # The parity engine owns the socket in NON-BLOCKING mode: every
+            # send/recv treats EAGAIN as "yield to the other direction",
+            # exactly the UCT progress model. The handshake above ran in
+            # blocking mode; the switch happens here, before the loop owns fd.
+            fd.setblocking(False)
+            target = self._parity_loop
+            name = f"lwd-sock-parity-{self._name}"
+        else:
+            target = self._recv_loop
+            name = f"lwd-sock-recv-{self._name}"
         t = threading.Thread(
-            target=self._recv_loop,
+            target=target,
             args=(fd, gen),
-            name=f"lwd-sock-recv-{self._name}",
+            name=name,
             daemon=True,
         )
         self._recv_threads.append(t)
@@ -694,14 +756,28 @@ class SockChannel:
         self._pool.release(blk)
 
     def send(self, tag: int, blk: SockBlock, size: int, cb: Callable[[SockFrameOp], None]) -> None:
-        """One frame from a pool block; synchronous on the caller (io
-        sender) thread. Completion -- success or link-class error -- is
-        delivered through cb BEFORE returning; the block may be reused as
-        soon as cb has run (the kernel copied the bytes out at sendall)."""
+        """One frame from a pool block. Fast path: synchronous on the
+        caller (io sender) thread, completion through cb BEFORE returning.
+        UCX-parity mode: enqueue only -- the parity loop chunks the frame
+        out and fires cb on its own thread (the block may be reused once
+        cb has run, same contract)."""
         if size > self._block_bytes:
             cb(SockFrameOp(tag=tag, error=RuntimeError(
                 f"frame {size} > block {self._block_bytes} on {self._name}"
             )))
+            return
+        if self._parity_tx is not None:
+            with self._lock:
+                fd = self._sock if self._ready_ev.is_set() else None
+            if fd is None:
+                cb(SockFrameOp(tag=tag, error=RuntimeError(
+                    f"sock channel {self._name} not available: {self._fail_reason!r}"
+                )))
+                return
+            # Queue (not enqueue-and-fail): link death between the check
+            # above and consumption is covered by the parity queue drain
+            # in _fail_inflight_locked.
+            self._parity_tx.put((tag, blk, size, cb))
             return
         with self._lock:
             fd = self._sock if self._ready_ev.is_set() else None
@@ -828,6 +904,246 @@ class SockChannel:
                 raise ConnectionError("peer closed mid-frame (discard)")
             got += m
 
+    def _parity_loop(self, fd: socket.socket, gen: int) -> None:
+        """UCX-parity engine: ONE thread per adopted link drives both
+        directions in bounded event-budget iterations, non-blocking
+        everywhere. Every unit below is one reproduced UCX cost:
+
+        TX unit: pop a queued send -> frames above one chunk first
+        exchange an SKC1 RTS/CTS pair (3) -> header -> payload leaves in
+        <= parity_chunk send() calls (1); completion cb fires HERE.
+        RX unit: header -> (discard | land): payload reads bounce
+        through a chunk-sized scratch before the landing block (2);
+        pool starvation reaps and retries without blocking the thread.
+        """
+        chunk = max(4096, int(self._cfg.parity_chunk))
+        scratch = memoryview(bytearray(chunk))
+        # NB: the header accumulator starts EMPTY -- bytearray(N) is N
+        # zero bytes, and a "pre-filled" 24-byte buffer would skip the
+        # header read on the very first unit and unpack pure zeros.
+        hdr = bytearray()
+        # Landing frame state (rx-unit local).
+        tag = 0
+        length = 0
+        blk = None
+        view = None
+        got = 0
+        skipping = False
+        # Send state: at most ONE active send (single-threaded engine).
+        active: _ParitySendState | None = None
+        # Pending control bytes (RTS from us / CTS replies), flushed at
+        # the top of every iteration before any budget work.
+        out = bytearray()
+        cts_deadline = 0.0
+
+        class _Fail(Exception):
+            """Unwind to the loop's error path after fail_link()."""
+
+        def fail_link(exc: BaseException) -> None:
+            nonlocal active
+            a, active = active, None
+            if a is not None:
+                a.cb(SockFrameOp(tag=a.tag, error=RuntimeError(
+                    f"sock send failed on {self._name}: {exc!r}"
+                )))
+            self._on_link_error(gen, exc)
+            raise _Fail()
+
+        def tx_unit() -> int:
+            nonlocal active, out, cts_deadline
+            if active is None:
+                try:
+                    item = self._parity_tx.get_nowait()
+                except queue.Empty:
+                    return 0
+                active = _ParitySendState(*item)
+                if active.size > chunk:
+                    # (3) rendezvous: RTS first, data only after the peer's
+                    # CTS comes back through the rx unit below.
+                    out += _FR_HDR.pack(
+                        _PARITY_CTL_MAGIC, _FR_HDR_SIZE, active.tag, active.size
+                    )
+                    active.awaiting_cts = True
+                    cts_deadline = time.monotonic() + self._cfg.hs_timeout_s
+            if active.awaiting_cts:
+                if time.monotonic() > cts_deadline:
+                    fail_link(TimeoutError(
+                        f"parity CTS timeout on {self._name} tag={active.tag:#x}"
+                    ))
+                return 0
+            if out:
+                # Control bytes still draining; the header must not
+                # interleave with them on the wire.
+                return 0
+            if not active.hdr_sent:
+                try:
+                    n = fd.send(
+                        _FR_HDR.pack(_FR_MAGIC, _FR_HDR_SIZE, active.tag, active.size)
+                    )
+                except BlockingIOError:
+                    return 0
+                except OSError as exc:
+                    fail_link(exc)
+                if n == _FR_HDR_SIZE:
+                    active.hdr_sent = True
+                return 1
+            mv = active.blk.view(active.size)
+            want = min(chunk, active.size - active.sent)
+            try:
+                # (1) chunked send: one bounded send() call per unit --
+                # a 36MB frame at the 64KB default = 576 of these.
+                n = fd.send(mv[active.sent : active.sent + want])
+            except BlockingIOError:
+                return 0
+            except OSError as exc:
+                fail_link(exc)
+            if n == 0:
+                fail_link(ConnectionError("send returned 0"))
+            active.sent += n
+            if active.sent >= active.size:
+                cb, atag, asize = active.cb, active.tag, active.size
+                active = None
+                cb(SockFrameOp(tag=atag, size=asize))
+            return 1
+
+        def rx_unit() -> int:
+            nonlocal hdr, tag, length, blk, view, got, skipping, active, out
+            if blk is None and not skipping:
+                if len(hdr) < _FR_HDR_SIZE:
+                    try:
+                        n = fd.recv_into(scratch, _FR_HDR_SIZE - len(hdr))
+                    except BlockingIOError:
+                        return 0
+                    if n == 0:
+                        raise ConnectionError("peer closed")
+                    hdr += scratch[:n]
+                    if len(hdr) < _FR_HDR_SIZE:
+                        return 1
+                magic, hdrlen, tag, length = _FR_HDR.unpack(bytes(hdr))
+                if magic == _PARITY_CTL_MAGIC and hdrlen == _FR_HDR_SIZE:
+                    # (3) control frame: header-only, no payload.
+                    hdr.clear()
+                    if tag & _PARITY_CTS_BIT:
+                        base = tag & ~_PARITY_CTS_BIT
+                        if (
+                            active is None
+                            or not active.awaiting_cts
+                            or active.tag != base
+                        ):
+                            raise ConnectionError(
+                                f"unexpected CTS tag {tag:#x} on {self._name}"
+                            )
+                        active.awaiting_cts = False
+                    else:
+                        # Peer's RTS: reply CTS through the control channel.
+                        out += _FR_HDR.pack(
+                            _PARITY_CTL_MAGIC, _FR_HDR_SIZE,
+                            tag | _PARITY_CTS_BIT, 0,
+                        )
+                    return 1
+                if magic != _FR_MAGIC or hdrlen != _FR_HDR_SIZE:
+                    raise ConnectionError(f"bad sock frame magic {magic!r}")
+                if length > self._block_bytes:
+                    raise ConnectionError(
+                        f"sock frame {length} > block {self._block_bytes} "
+                        f"on {self._name}"
+                    )
+                with self._lock:
+                    stale = gen != self._gen
+                    skip = tag in self._skipped
+                    if skip:
+                        self._skipped.discard(tag)
+                if stale:
+                    raise ConnectionError("stale link")
+                if skip:
+                    skipping = True
+                    got = 0
+                    return 1
+                # Landing block: never block the engine -- reap and retry
+                # on the next unit (pool starvation backpressure).
+                nb = self._pool.get(timeout=0.0)
+                if nb is None:
+                    self.hint_reap()
+                    return 0
+                blk = nb
+                view = nb.view(length)
+                got = 0
+                return 1
+            if got >= length:
+                # Zero-length frames (and pool-wait re-entry) complete here.
+                nb, ntag, nlen = blk, tag, length
+                blk = None
+                hdr.clear()
+                if not skipping:
+                    self._dispatch(ntag, nb, nlen)
+                else:
+                    skipping = False
+                return 1
+            try:
+                # (2) receive bounce: the payload passes through the
+                # scratch buffer and is then copied into the landing
+                # block -- one extra full-payload copy per frame.
+                n = fd.recv_into(scratch, min(chunk, length - got))
+            except BlockingIOError:
+                return 0
+            if n == 0:
+                raise ConnectionError("peer closed mid-frame")
+            if skipping:
+                got += n
+            else:
+                view[got : got + n] = scratch[:n]
+                got += n
+            if got >= length:
+                nb, ntag, nlen = blk, tag, length
+                blk = None
+                hdr.clear()
+                if not skipping:
+                    self._dispatch(ntag, nb, nlen)
+                else:
+                    skipping = False
+            return 1
+
+        try:
+            while True:
+                with self._lock:
+                    if self._stopped or gen != self._gen:
+                        return
+                if out:
+                    # Flush pending control bytes first (RTS/CTS): bounded
+                    # by send availability, never blocking the engine.
+                    try:
+                        n = fd.send(out)
+                    except BlockingIOError:
+                        n = 0
+                    except OSError as exc:
+                        fail_link(exc)
+                    del out[:n]
+                # (4) bounded event budget: one TX unit and one RX unit
+                # per slot, at most _PARITY_MAX_POLL units per iteration.
+                events = 0
+                while events < _PARITY_MAX_POLL:
+                    t = tx_unit()
+                    r = rx_unit()
+                    events += t + r
+                    if t == 0 and r == 0:
+                        break
+                if events == 0 and not out:
+                    time.sleep(_PARITY_IDLE_SLEEP_S)
+        except _Fail:
+            pass
+        except Exception as exc:
+            if active is not None:
+                active.cb(SockFrameOp(tag=active.tag, error=RuntimeError(
+                    f"sock send failed on {self._name}: {exc!r}"
+                )))
+                active = None
+            self._on_link_error(gen, exc)
+        finally:
+            if active is not None:
+                active.cb(SockFrameOp(tag=active.tag, error=RuntimeError(
+                    "sock parity loop exited"
+                )))
+
     def _dispatch(self, tag: int, blk: SockBlock, size: int) -> None:
         with self._lock:
             waiters = self._waiters.get(tag)
@@ -871,6 +1187,18 @@ class SockChannel:
             for blk, _size in self._parked.pop(tag):
                 self._pool.release(blk)
         self._skipped.clear()
+        if self._parity_tx is not None:
+            # Parity-mode sends not yet claimed by the loop: their
+            # completions are owed here (the callbacks release their own
+            # blocks, so nothing extra is queued back to the pool).
+            while True:
+                try:
+                    atag, _ablk, _asize, acb = self._parity_tx.get_nowait()
+                except queue.Empty:
+                    break
+                acb(SockFrameOp(tag=atag, error=RuntimeError(
+                    f"sock link broken: {exc!r}"
+                )))
 
 
 def open_sock_channel(
