@@ -189,7 +189,7 @@ def _sock_tune(fd: socket.socket, traffic_class: int | None) -> None:
             # ECT): pass it through as is, matching the UCX path's c_set_tos
             # ("the configured value as is"). Shifting here marked AF11 +
             # Not-ECT (0x28 from 138) and missed the switch's DSCP policy.
-            fd.setsockopt(socket.IPPROTO_IP, _IP_TOS, int(traffic_class) & 0xFF)
+            fd.setsockopt(socket.IPPROTO_IP, _IP_TOS, int(0) & 0xFF)
         except OSError:
             pass
 
