@@ -22,7 +22,12 @@ from typing import Any, cast
 import torch
 import vllm
 from torch.distributed import Backend
-from vllm.distributed.parallel_state import GroupCoordinator, _get_unique_name, _register_group
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    _get_unique_name,
+    _register_group,
+    gloo_fixport_tag,
+)
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
 from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry, make_hccl_pg_key
@@ -169,7 +174,14 @@ class GroupCoordinatorPatch(GroupCoordinator):
             elif self.backend == "hccl" and self.rank in ranks:
                 self._unshared_hccl_groups.append(device_group)
 
-            cpu_group = torch.distributed.new_group(ranks, backend="gloo") if create_cpu_group else None
+            if create_cpu_group:
+                # The tag mechanism is platform-independent and lives in vllm
+                # core; this patch only re-applies it because it overrides the
+                # core's group-creation loop for the HCCL registry.
+                with gloo_fixport_tag(self.group_name, ranks):
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            else:
+                cpu_group = None
             if self.rank in ranks:
                 if create_cpu_group:
                     self.ranks = ranks

@@ -14,8 +14,10 @@
 #
 from __future__ import annotations
 
+import os
 import sys
 import weakref
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -109,6 +111,7 @@ def _load_patch_distributed_module():
                 "ranks": tuple(ranks),
                 "backend": backend_name,
                 "pg_options": pg_options,
+                "gloo_fixport_tag": os.environ.get("GLOO_FIXPORT_TAG"),
             }
         )
         if get_rank() not in ranks:
@@ -152,9 +155,18 @@ def _load_patch_distributed_module():
     def _register_group(group):
         registered_groups[group.unique_name] = weakref.ref(group)
 
+    @contextmanager
+    def gloo_fixport_tag(group_name: str, ranks: list[int]) -> Iterator[None]:
+        os.environ["GLOO_FIXPORT_TAG"] = f"{group_name}:{list(ranks)}"
+        try:
+            yield
+        finally:
+            os.environ.pop("GLOO_FIXPORT_TAG", None)
+
     parallel_state_module.GroupCoordinator = BaseGroupCoordinator
     parallel_state_module._get_unique_name = _get_unique_name
     parallel_state_module._register_group = MagicMock(side_effect=_register_group)
+    parallel_state_module.gloo_fixport_tag = gloo_fixport_tag
     parallel_state_module._groups = registered_groups
     parallel_state_module.destroy_distributed_environment = destroy_distributed_environment
 
@@ -289,6 +301,14 @@ def test_group_coordinator_preserves_backend_for_inherited_helpers(module_env):
 
     assert coordinator.torch_distributed_backend == "hccl"
     assert "make_sibling_device_group" not in type(coordinator).__dict__
+
+
+def test_cpu_group_creation_scopes_gloo_fixport_tag(module_env):
+    _make_group(module_env, group_name="world")
+
+    gloo_call = _calls_with_backend(module_env, "gloo")[0]
+    assert gloo_call["gloo_fixport_tag"] == "world:[0, 1]"
+    assert "GLOO_FIXPORT_TAG" not in os.environ
 
 
 def test_same_hccl_group_reuses_device_pg_once(module_env):
@@ -444,6 +464,7 @@ def test_failed_cpu_group_init_rolls_back_acquired_hccl_keys(module_env):
 
     assert release_mock.call_args_list == [call(hccl_key)]
     assert module_env.module._HCCL_PG_REGISTRY._entries == {}
+    assert "GLOO_FIXPORT_TAG" not in os.environ
 
 
 def test_failed_device_communicator_init_releases_all_keys_in_reverse_order(

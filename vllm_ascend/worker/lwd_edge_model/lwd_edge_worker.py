@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
@@ -25,6 +26,7 @@ from vllm_ascend.worker.lwd_edge_model.lwd_edge_model_runner import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.lwd import LwdConnectionId, LwdDPConnection
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.worker_base import CompilationTimes
 
@@ -59,6 +61,35 @@ class LwdEdgeWorker(LwdWorkerBase):
             "[lwd-edge] worker ready: duplex channels (UP/DOWN) initialized on global rank=%d",
             self.rank,
         )
+
+    def lwd_build_runtime_connection(self, conn: LwdDPConnection) -> bool | None:
+        """Build one discovered cloud connection on the Host endpoint rank."""
+        if get_tensor_model_parallel_rank() != 0:
+            return None
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        result = lwd_host_channels.lwd_add_runtime_connection(conn)
+        if result is True:
+            self.comm_service.reset_connection(conn.connection_id)
+        return result
+
+    def lwd_wait_runtime_connection(self, connection_id: LwdConnectionId, timeout_s: float) -> bool | None:
+        """Wait for both UCX directions; non-endpoint ranks have no IO to wait on."""
+        if get_tensor_model_parallel_rank() != 0:
+            return None
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
+
+    def lwd_remove_runtime_connection(self, connection_id: LwdConnectionId) -> bool | None:
+        """Remove a quiesced connection; callers stop routing and abort it first."""
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        if not lwd_host_channels.lwd_host_has_io():
+            return None
+        removed = lwd_host_channels.lwd_remove_runtime_connection(connection_id)
+        self.comm_service.abort_connection(connection_id, RuntimeError("[LWD] dynamic connection was replaced"))
+        return removed
 
     def shutdown(self) -> None:
         """Release channel FIFOs and HCCL groups before native teardown."""

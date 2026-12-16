@@ -115,13 +115,14 @@ class LwdCloudWorker(LwdWorkerBase):
 
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        self._lwd_dynamic_membership = lwd_config.topology.dynamic_membership
         self._lwd_dp_idx = self.vllm_config.parallel_config.data_parallel_index
         self._lwd_connections = tuple(
             connection.connection_id
             for connection in lwd_config.connections
             if connection.connection_id.dp_idx == self._lwd_dp_idx
         )
-        if not self._lwd_connections:
+        if not self._lwd_connections and not lwd_config.topology.dynamic_membership:
             raise RuntimeError(
                 f"[Lwd][cloud-worker] no topology connection for cloud={lwd_config.instance.id} dp={self._lwd_dp_idx}"
             )
@@ -153,7 +154,11 @@ class LwdCloudWorker(LwdWorkerBase):
         self._lwd_early_recv_connections = tuple(
             connection for connection in self._lwd_connections if self._lwd_up_src_ranks[connection] == global_rank
         )
-        self._lwd_is_early_recv_endpoint = bool(self._lwd_early_recv_connections)
+        self._lwd_is_early_recv_endpoint = bool(self._lwd_early_recv_connections) or (
+            lwd_config.topology.dynamic_membership
+            and lwd_config.topology.is_host_comm
+            and get_tensor_model_parallel_rank() == 0
+        )
         self._lwd_up_hidden_size = self._lwd_up_layout.hidden_size
         if self._lwd_is_early_recv_endpoint:
             global _ENDPOINT_WORKER
@@ -347,21 +352,9 @@ class LwdCloudWorker(LwdWorkerBase):
     def lwd_attach_runtime_connection_mqs(
         self, connection_id: ConnectionId, hint_handle_str: str | None = None
     ) -> Handle | None:
-        """Runtime-added connection (elastic scale-out, C-4): attach the
-        hint MQ, create the done MQ, add both to the per-connection
-        dicts, and return the done MQ's handle for the engine's reader.
-
-        The hint MQ's handle arrives EXPLICITLY via the RPC argument:
-        env vars do NOT cross the MultiprocExecutor process boundary at
-        runtime (they only work at startup where workers inherit the
-        engine's env). Only the endpoint Worker (the one that runs the
-        early-recv thread with actual connections) does the work; others
-        return None.
-
-        Idempotent: an already-attached connection just returns its
-        existing done MQ handle."""
-        if not getattr(self, "_lwd_early_recv_connections", ()):
-            return None  # not the endpoint Worker
+        """Attach one dynamic connection's MQs on the early-recv endpoint."""
+        if not getattr(self, "_lwd_is_early_recv_endpoint", False):
+            return None
         if connection_id in self._irecv_hint_mqs:
             done_mq = self._irecv_done_mqs.get(connection_id)
             if done_mq is not None:
@@ -377,7 +370,7 @@ class LwdCloudWorker(LwdWorkerBase):
         )
 
         if hint_handle_str is None:
-            return None  # the engine didn't pass the handle (wiring bug)
+            return None
         hint_mq = MessageQueue.create_from_handle(_decode_handle(hint_handle_str), 0)
         done_mq = create_report_mq()
         self._irecv_hint_mqs[connection_id] = hint_mq
@@ -385,68 +378,92 @@ class LwdCloudWorker(LwdWorkerBase):
         return done_mq.export_handle()
 
     def lwd_build_runtime_connection(self, conn: Any) -> bool | None:
-        """Build one runtime connection's UCX serve pair (elastic
-        scale-out, cloud_share C-3) and extend the worker's connection
-        state on EVERY TP rank. The EngineCore calls this via
-        ``collective_rpc`` on all Workers — the runner's
-        ``request_connection`` searches ``_lwd_connections`` by edge_id
-        on every rank, so the state extension cannot be endpoint-only.
-        The UCX build itself is endpoint-only (the listener owner);
-        others return None (``not my job``, distinct from False
-        ``build refused``)."""
+        """Build one connection's UCX pair and extend every local TP rank."""
         from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
         connection_id = conn.connection_id
         if connection_id.dp_idx != self._lwd_dp_idx:
-            # Another DP rank's connection: only the connection's own
-            # DP engine may extend state or build a serve pair for it.
-            # Extending here anyway adds a second id per edge to
-            # _lwd_connections and breaks the runner's per-edge
-            # connection uniqueness on a multi-DP cloud.
             return None
-        # State extension on ALL Workers: the model runner on every TP
-        # rank resolves requests to connections via this tuple, and the
-        # harvest path subscripts _lwd_up_srcanks on every rank too.
         if connection_id not in self._lwd_connections:
             self._lwd_connections = (*self._lwd_connections, connection_id)
             if hasattr(self, "_lwd_up_src_ranks"):
-                # Host comm maps every connection to the TP0 rank.
-                from vllm.distributed.parallel_state import get_tp_group
-
                 self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
 
-        if not lwd_host_channels.lwd_host_has_io():
-            # Endpoint ownership is IO ownership; sidecar keeps listeners in
-            # the daemon rather than in this Worker process.
-            return None  # not the endpoint Worker; state already extended
+        if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
+            return None
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
-        if result is True:
-            # Early-recv state: only the endpoint Worker consumes hints
-            # for this connection (the MQ attach RPC handles the MQs).
-            if connection_id not in self._lwd_early_recv_connections:
-                self._lwd_early_recv_connections = (
-                    *self._lwd_early_recv_connections,
-                    connection_id,
-                )
+        if result is True and connection_id not in self._lwd_early_recv_connections:
+            self._lwd_early_recv_connections = (
+                *self._lwd_early_recv_connections,
+                connection_id,
+            )
         return result
 
-    def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
-        """Reset an idle sidecar connection after its edge re-registers.
+    def lwd_wait_runtime_connection(self, connection_id: ConnectionId, timeout_s: float) -> bool | None:
+        """Wait on the endpoint that owns this DP's Host IO pair."""
+        if connection_id.dp_idx != self._lwd_dp_idx:
+            return None
+        if not getattr(self, "_lwd_is_early_recv_endpoint", False):
+            return None
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
-        The daemon protocol has no restart event. The cloud control plane's
-        fresh registration is therefore the authoritative Edge incarnation
-        boundary. Only the endpoint worker owning early receive acts; other
-        TP ranks return None. Logical invalidation happens before the data-plane
-        reset so no old hint can be submitted between the two steps.
+        return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
+
+    def lwd_remove_runtime_connection(
+        self, connection_id: ConnectionId, timeout_s: float = _LWD_SHUTDOWN_TIMEOUT_S
+    ) -> bool | None:
+        """Close old IO before safely releasing its staged device buffers."""
+        if connection_id.dp_idx != self._lwd_dp_idx:
+            return None
+        if getattr(self, "_lwd_is_early_recv_endpoint", False):
+            self.drop_connection_early_recv(connection_id)
+            from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+            lwd_host_channels.lwd_remove_runtime_connection(connection_id)
+            lwd_get_data_plane().abort_connection(
+                connection_id,
+                RuntimeError("[LWD] dynamic connection was replaced"),
+            )
+            thread = self._lwd_early_recv_thread
+            deadline = time.monotonic() + timeout_s
+            while connection_id in self._early_recv_dropping:
+                if thread is None or not thread.is_alive():
+                    self._early_recv_drain_retiring()
+                if connection_id not in self._early_recv_dropping:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"[LWD] early receive did not drain: {connection_id}")
+                time.sleep(0.001)
+            for mqs in (self._irecv_hint_mqs, self._irecv_done_mqs):
+                mq = mqs.pop(connection_id, None)
+                if mq is not None:
+                    mq.shutdown()
+        self._lwd_connections = tuple(item for item in self._lwd_connections if item != connection_id)
+        self._lwd_early_recv_connections = tuple(
+            item for item in self._lwd_early_recv_connections if item != connection_id
+        )
+        self._lwd_up_src_ranks.pop(connection_id, None)
+        self._lwd_down_next_seqno.pop(connection_id, None)
+        return True if getattr(self, "_lwd_is_early_recv_endpoint", False) else None
+
+    def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
+        """Reset both UP and DOWN FIFOs at the accepted session boundary.
+
+        Only the endpoint worker owning early receive acts; other TP ranks
+        return None. Logical invalidation happens before the data-plane reset
+        so no old hint can be submitted between the two steps.
         """
         if connection_id not in self._lwd_early_recv_connections:
             return None
-        self.drop_connection_early_recv(connection_id)
+        with self._early_recv_lock:
+            self._early_recv_drop_locked(connection_id)
+            self._early_recv_failed_connections.discard(connection_id)
+        lwd_get_data_plane().reset_connection(connection_id)
         from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
         lwd_host_channels.lwd_reset_peer_connection(connection_id)
         lwd_logger.info(
-            "[LWD][pre-recv] sidecar peer reset connection=%s",
+            "[LWD][pre-recv] peer session reset connection=%s",
             connection_id,
         )
         return True
@@ -518,6 +535,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 hint_mqs
                 and all(connection in self._early_recv_failed_connections for connection in hint_mqs)
                 and not self._early_recv_dropping
+                and not self._lwd_dynamic_membership
             ):
                 # Best-effort delivery of anything a fail path just queued
                 # during the tail flush (error reports included) before the
