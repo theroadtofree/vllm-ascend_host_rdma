@@ -221,6 +221,9 @@ class LwdCloudWorker(LwdWorkerBase):
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._lwd_up_post_recvs(scheduler_output)
 
+        if self._lwd_is_early_recv_endpoint:
+            lwd_get_data_plane().wait_up_wire()
+
         # finished_req_ids releases runner and host-stage request state.
         if scheduler_output.finished_req_ids:
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
