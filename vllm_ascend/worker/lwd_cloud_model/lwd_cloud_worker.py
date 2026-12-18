@@ -136,9 +136,13 @@ class LwdCloudWorker(LwdWorkerBase):
         )
         self._lwd_up_tail_sizes = self._lwd_up_layout.tail_sizes_per_token
         if lwd_config.topology.is_host_comm:
-            # Host links terminate at TP rank 0 of this instance world.
-            tp0_rank = global_rank - get_tensor_model_parallel_rank()
-            self._lwd_up_src_ranks = {connection: tp0_rank for connection in self._lwd_connections}
+            # Host links terminate at the (PCP 0, TP 0) rank of this instance
+            # world. Lazy import keeps the UCX stack out of the HCCL path.
+            from vllm_ascend.distributed.lwd_data_plane.host import (
+                lwd_dp_endpoint_rank,
+            )
+
+            self._lwd_up_src_ranks = {connection: lwd_dp_endpoint_rank() for connection in self._lwd_connections}
         else:
             from vllm.distributed.lwd import LwdParallelGroupsSpec
 
@@ -387,7 +391,8 @@ class LwdCloudWorker(LwdWorkerBase):
         if connection_id not in self._lwd_connections:
             self._lwd_connections = (*self._lwd_connections, connection_id)
             if hasattr(self, "_lwd_up_src_ranks"):
-                self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
+                # Host comm maps every connection to the DP's (PCP 0, TP 0) rank.
+                self._lwd_up_src_ranks[connection_id] = lwd_host_channels.lwd_dp_endpoint_rank()
 
         if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
             return None

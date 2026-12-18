@@ -16,6 +16,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 import pytest
+from vllm.v1.lwd_observability import lwd_observability
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -136,6 +137,7 @@ def load_worker_methods():
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
         "lwd_logger": fake_logger_module.lwd_logger,
+        "lwd_observability": lwd_observability,
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
         "_LWD_EARLY_RECV_LOOP_SLEEP_S": 0.002,
@@ -199,6 +201,7 @@ class FakeDataPlane:
         self.error: RuntimeError | None = None
         self.errors: dict[object, RuntimeError] = {}
         self.aborted_connections: list[object] = []
+        self.reset_connections: list[object] = []
 
     def submit_recv(self, request: object) -> FakeFuture:
         error = self.errors.get(request.connection, self.error)
@@ -211,6 +214,9 @@ class FakeDataPlane:
 
     def abort_connection(self, connection: object, error: RuntimeError) -> None:
         self.aborted_connections.append(connection)
+
+    def reset_connection(self, connection: object) -> None:
+        self.reset_connections.append(connection)
 
 
 class FakeDoneMq:
@@ -303,6 +309,7 @@ def worker(monkeypatch: pytest.MonkeyPatch):
         device_factory=FakeBuffer,
     )
     instance._lwd_early_recv_connections = (DEFAULT_CONNECTION,)
+    instance._lwd_dynamic_membership = False
     instance._irecv_done_mqs = {DEFAULT_CONNECTION: FakeDoneMq()}
     instance._data_plane = data_plane
     instance.model_runner = NS(lwd_release_finished=lambda req_ids: None)
@@ -885,6 +892,7 @@ def test_watermark_gap_isolated_and_recovers_without_starvation(
 def test_runtime_attach_connection_mqs_uses_zero_arg_report_factory(worker, monkeypatch: pytest.MonkeyPatch) -> None:
     """Runtime MQ attachment must use the same zero-arg factory as startup."""
     worker._lwd_early_recv_connections = (OTHER_CONNECTION,)
+    worker._lwd_is_early_recv_endpoint = True
     worker._irecv_hint_mqs = {}
     worker._irecv_done_mqs = {}
     hint_mq = object()
@@ -934,6 +942,7 @@ def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: py
     assert resets == []
     assert worker.lwd_reset_peer_connection(DEFAULT_CONNECTION) is True
     assert worker._early_recv_report_pending == []
+    assert worker._data_plane.reset_connections == [DEFAULT_CONNECTION]
     worker._report_irecv_completions()
     start_early_irecv(worker, make_hint(0, ["new"], [2], [0], [2]))
     worker._report_irecv_completions()
