@@ -716,6 +716,20 @@ class LwdCloudWorker(LwdWorkerBase):
                 ValueError(f"malformed UP receive hint: {hint!r}"),
             )
             return
+        from vllm.distributed.lwd.lwd_payload_scrambler import (
+            lwd_register_scramble_peer,
+        )
+
+        # The hint carries the peer's (session, boot) generation pair from
+        # the engine process; refreshing this process-local scrambler here
+        # (idempotent, same pair on every hint of the connection) is what
+        # lets the v4 seed gate pass inside this TP worker process, whose
+        # UP receives and DOWN sends both derive seeds.
+        lwd_register_scramble_peer(
+            fields.connection,
+            session_id=fields.session_id,
+            boot_id=fields.boot_id,
+        )
         key = (fields.connection, LwdChannelType.UP, fields.seqno)
         with self._early_recv_lock:
             if fields.connection in self._early_recv_failed_connections:
