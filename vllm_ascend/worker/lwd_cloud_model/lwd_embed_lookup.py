@@ -25,7 +25,9 @@ again for the answer; and the ids it read out would land on the host, where
 prompt ids may not be. Tensor parallelism splits the table over the
 vocabulary, so the digest index of every shard is replicated across the ranks
 once at load time: each rank then answers for the whole vocabulary alone and
-the per-request path enters no collective.
+the per-request path enters no collective. Prefill context parallelism shards
+the vocabulary over PCP x TP, so the indexes of the TP groups are exchanged
+over the PCP group as well.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ import random
 import numpy as np
 import torch
 import torch.distributed as dist
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger
 
 LWD_NO_EMBED_ROW = -1
 """Id reported for an embedding row no table row matches."""
@@ -52,9 +54,10 @@ class LwdEmbedLookup:
     """Raw ids of embedding rows, by digest of the cloud's own embedding table.
 
     One instance per cloud worker, built once the model has loaded. Tensor
-    parallelism splits the table over the vocabulary, so each rank owns a
-    shard; the digests of every shard are replicated here at load time, which
-    lets a rank answer for rows it does not own without a collective.
+    parallelism, with prefill context parallelism over PCP x TP, splits the
+    table over the vocabulary, so each rank owns a shard; the digests of every
+    shard are replicated here at load time, which lets a rank answer for rows
+    it does not own without a collective.
     """
 
     def __init__(self, weight: torch.Tensor, vocab_start: int, vocab_size: int) -> None:
@@ -69,7 +72,7 @@ class LwdEmbedLookup:
         Raises:
             ValueError: The table's elements are of a width with no integer
                 view, leaving their bits unreadable.
-            RuntimeError: A rank of the tensor-parallel group withheld its
+            RuntimeError: A rank of a group holding table shards withheld its
                 digest index, leaving the replicated index incomplete.
         """
         self._weight = weight
@@ -94,7 +97,7 @@ class LwdEmbedLookup:
         )
         self._num_local = min(weight.shape[0], max(0, vocab_size - vocab_start))
         self._device_digests, self._device_ids = self._replicated_index()
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[engram] embed lookup: %d local rows from id %d, hidden %d, %d index rows",
             self._num_local,
             vocab_start,
@@ -130,6 +133,11 @@ class LwdEmbedLookup:
         own. Replicating the digests (not the weights) costs a couple of
         megabytes per rank and is what keeps the per-request search local.
 
+        With the PCP x TP vocabulary sharding one TP group holds only part of
+        the vocabulary, so the indexes the TP groups built are exchanged over
+        the PCP group next: every rank then holds every shard of the table, as
+        it does with tensor parallelism alone.
+
         Raises:
             RuntimeError: A rank withheld its part of the index.
         """
@@ -140,15 +148,17 @@ class LwdEmbedLookup:
             ],
             axis=1,
         )
-        from vllm.distributed import get_tp_group
+        from vllm.distributed import get_pcp_group, get_tp_group
 
-        tp_group = get_tp_group() if dist.is_initialized() else None
-        if tp_group is not None and tp_group.world_size > 1:
-            gathered: list[object] = [None] * tp_group.world_size
-            dist.all_gather_object(gathered, local, group=tp_group.device_group)
+        groups = (get_tp_group(), get_pcp_group()) if dist.is_initialized() else ()
+        for group in groups:
+            if group.world_size == 1:
+                continue
+            gathered: list[object] = [None] * group.world_size
+            dist.all_gather_object(gathered, local, group=group.device_group)
             parts = [part for part in gathered if isinstance(part, np.ndarray)]
-            if len(parts) != tp_group.world_size:
-                raise RuntimeError(f"[LWD] {len(parts)} of {tp_group.world_size} ranks sent an embedding index")
+            if len(parts) != group.world_size:
+                raise RuntimeError(f"[LWD] {len(parts)} of {group.world_size} ranks sent an embedding index")
             local = np.concatenate(parts, axis=0)
         # Ordered by digest, and by ascending id within one digest, so the
         # first match of a row is the lowest matching id: every rank and every

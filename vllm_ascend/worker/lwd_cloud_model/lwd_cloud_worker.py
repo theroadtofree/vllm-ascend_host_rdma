@@ -23,7 +23,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -136,9 +136,13 @@ class LwdCloudWorker(LwdWorkerBase):
         )
         self._lwd_up_tail_sizes = self._lwd_up_layout.tail_sizes_per_token
         if lwd_config.topology.is_host_comm:
-            # Host links terminate at TP rank 0 of this instance world.
-            tp0_rank = global_rank - get_tensor_model_parallel_rank()
-            self._lwd_up_src_ranks = {connection: tp0_rank for connection in self._lwd_connections}
+            # Host links terminate at the (PCP 0, TP 0) rank of this instance
+            # world. Lazy import keeps the UCX stack out of the HCCL path.
+            from vllm_ascend.distributed.lwd_data_plane.host import (
+                lwd_dp_endpoint_rank,
+            )
+
+            self._lwd_up_src_ranks = {connection: lwd_dp_endpoint_rank() for connection in self._lwd_connections}
         else:
             from vllm.distributed.lwd import LwdParallelGroupsSpec
 
@@ -165,7 +169,7 @@ class LwdCloudWorker(LwdWorkerBase):
             _ENDPOINT_WORKER = self
             self._lwd_init_lwd_host_stager()
             self._start_lwd_early_recv_thread()
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] worker local_rank=%d global_rank=%d dp_idx=%d endpoint=%s hidden=%d",
             self.rank,
             global_rank,
@@ -203,7 +207,7 @@ class LwdCloudWorker(LwdWorkerBase):
         layer_names = [
             n for n, _ in model.named_modules() if n.count("layers.") == 1 and n.endswith(tuple("0123456789"))
         ]
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][cloud-model] loaded layers=%s first=%s last=%s "
             "(config pp=%d tp=%d, my rank=%d) — full load should cover every layer from 0",
             len(layers) if layers is not None else "?",
@@ -330,7 +334,7 @@ class LwdCloudWorker(LwdWorkerBase):
         # The engine fetches this MQ's handle through
         # lwd_early_recv_done_handle over collective_rpc once the executor
         # is up, so the vllm executor stays free of LWD plumbing.
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] comm thread starting rank=%d hint MQ=%s",
             self.rank,
             "attached" if any(mq is not None for mq in self._irecv_hint_mqs.values()) else "none",
@@ -387,7 +391,8 @@ class LwdCloudWorker(LwdWorkerBase):
         if connection_id not in self._lwd_connections:
             self._lwd_connections = (*self._lwd_connections, connection_id)
             if hasattr(self, "_lwd_up_src_ranks"):
-                self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
+                # Host comm maps every connection to the DP's (PCP 0, TP 0) rank.
+                self._lwd_up_src_ranks[connection_id] = lwd_host_channels.lwd_dp_endpoint_rank()
 
         if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
             return None
@@ -482,7 +487,7 @@ class LwdCloudWorker(LwdWorkerBase):
         # The current device is thread-local state; the comm thread must
         # set it once itself (or the irecv lands on card 0)
         torch.npu.set_device(self.device)
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] comm thread up rank=%d device=%s hint MQ=%s",
             self.rank,
             self.device,
