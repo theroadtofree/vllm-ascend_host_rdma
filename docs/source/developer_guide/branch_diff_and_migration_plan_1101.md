@@ -106,7 +106,7 @@ main 的 `vllm/config/lwd/topology.py` 已有：
 
 需要改造的直接阻塞点：
 
-1. `lwd_control_plane_factory.py:95-102` 要求每个 DP index 恰好一个连接，同一边同 DP 连接多个云会抛出 `NotImplementedError`。endpoint、cloud params、协调 client 和 sender 应从 `dp_idx` 索引改为完整连接键。
+1. `lwd_control_plane_factory.py:95-102` 要求每个 DP index 恰好一个连接，同一边同 DP 连接多个云会抛出 `NotImplementedError`。endpoint、cloud params 和 sender 应从 `dp_idx` 索引改为完整连接键。
 2. `lwd_handshake.py:91-127,152-174` 每云 DP 只有一个 `_session`，会拒绝第二个 edge。需改为按 identity/peer 的 session table，同时保持 HELLO 重试幂等、身份防串用和版本校验。
 
 23 的 wire v4 与 main 的消息版本属于不同演进线，不应直接覆盖。身份优先由 peer/连接上下文提供；确需进入消息的字段按 main 的 additive/default 规则追加并提升 `LWD_MESSAGE_VERSION`。
@@ -172,7 +172,7 @@ channel 身份需要从 `(dp_idx, edge_rank, cloud_rank)` 扩展为包含完整 
 
 以下不是可选的实现细节，而是迁移后的验收契约；消息类型和代码结构可按 main 重设计，但行为不能丢失：
 
-1. **per-cloud HELLO 语义**：保存并消费 `num_speculative_tokens`、`prefix_use_eagle`、`max_num_batched_tokens`、`max_num_seqs`、`prefix_alignment_tokens/required`、`prefix_hash_block_size`、`engine_index` 和 `coord_stats_addr`。多值直连下不同云可返回不同语义，必须按云保存，不能覆盖成一个全局值。
+1. **per-cloud HELLO 语义**：保存并消费 `num_speculative_tokens`、`prefix_use_eagle`、`max_num_batched_tokens`、`max_num_seqs`、`prefix_alignment_tokens/required`、`prefix_hash_block_size` 和 `engine_index`。多值直连下不同云可返回不同语义，必须按云保存，不能覆盖成一个全局值。
 2. **prefix resume fail-closed**：probe 零命中必须冻结为零命中；正命中必须复用 probe 时 pin 住的 `blocks_by_group` 和完全相同的 token 数。快照丢失或长度不一致应失败，不得重新调用 `find_longest_cache_hit` 导致 EAGLE/MTP 尾块二次回退。
 3. **GenChain 全量替换语义**：上报 prompt+已生成 token 的完整满块链，后一条全量替换前一条，使丢包可由后续消息自愈；仅采用 manifest 与云本地 hash 粒度 `ratio == 1` 的链。链到达前须限制本地占位内容被错误登记为缓存。
 4. **FinishNotify 收尾**：校验 prompt/completion 计数、完整链长度和 prompt 前缀链；`publish_cache=False` 或校验失败时仍释放 reservation 并结算真实 usage，但不得发布缓存。媒体身份不完整同样禁止发布。
@@ -185,7 +185,7 @@ channel 身份需要从 `(dp_idx, edge_rank, cloud_rank)` 扩展为包含完整 
 
 - 复核 23 的云侧 `skip_tokenizer_init`、`skip_mm_profiling`、`mm_encoder_remote`、multimodal registry 不建本地 encoder、tokenizer-less reasoning 配置。main 若已有等价启动路径则补回归，否则必须迁移行为。
 - 复核 23 在 DeepSeek V2、Qwen3.5、Qwen3-VL 中的 component-wise `lwd_skips_module`：云不建 visual tower、边避免重复 final norm、DeepStack 等组件与角色过滤一致。不能只迁权重过滤而漏掉模型构建条件。
-- 对 `vllm/v1/engine/{coordinator,core,utils}.py`、`executor/multiproc_executor.py`、`core/{kv_cache_manager,single_type_kv_cache_manager}.py`、`core/sched/{output,scheduler}.py`、`distributed/parallel_state.py` 和 `config/parallel.py` 建立逐文件处置表。至少覆盖 DP 唤醒/stats 地址、cloud-control 命令队列、固定 prefix resume、Mamba/preflight、window cap、placeholder embeds 运输和多实例 rank/world 推导。
+- 对 `vllm/v1/engine/{coordinator,core,utils}.py`、`executor/multiproc_executor.py`、`core/{kv_cache_manager,single_type_kv_cache_manager}.py`、`core/sched/{output,scheduler}.py`、`distributed/parallel_state.py` 和 `config/parallel.py` 建立逐文件处置表。至少覆盖原生 DP 唤醒、cloud-control 命令队列、固定 prefix resume、Mamba/preflight、window cap、placeholder embeds 运输和多实例 rank/world 推导。
 
 ### 4.3 vllm-ascend：真正需要迁移的多边数据面行为
 
@@ -306,7 +306,7 @@ flowchart LR
 ### WP2：在新 ROUTER/DEALER 控制面上实现多 peer 路由
 
 1. 将云握手单 `_session` 改为 identity/peer session table，保证多 edge 注册、HELLO 重试幂等、重复进程处理和版本校验。
-2. 将边侧“每个 DP index 只能有一个云连接”的限制改为 `LwdConnectionId` 索引，endpoint、cloud params、协调 client、FIRST_REQ client 和 sender 同步改造。
+2. 将边侧“每个 DP index 只能有一个云连接”的限制改为 `LwdConnectionId` 索引，endpoint、cloud params 和 sender 同步改造。
 3. 把旧 HELLO 中仍有价值的能力协商、拓扑互校和唤醒行为映射到新注册流程；调度上限、spec/prefix、对齐和 hash block size 等语义按 cloud 保存，禁止多值直连下全局覆盖；不恢复旧 pub/sub、旧接收线程和 `wire_version` 体系。
 4. 控制面路由键与拓扑 Spec 保持一致，覆盖 request notify、range/arrival 相关通知、结果、abort 和完成消息。
 5. 健康状态按 cloud/link 维护，禁止单个全局状态影响其他云；未知 peer、重复注册和断连必须明确处理。
@@ -377,7 +377,7 @@ flowchart LR
 | 2E2C | 完整连接矩阵、无串请求/串 buffer、连接建立/销毁与资源清理 |
 | 1E×N 多实例 | 实例发现、请求定向、多个云 engine 的 pending/watermark 分账 |
 | 多边×每边多前端 | 网关选云、计费/关停交互、前端到边到云的全链路关联 ID |
-| 云内多 DP/engine | `(edge, cloud, engine)` 定向路由、MC2/EP 域、FIRST_REQ 或等价唤醒语义 |
+| 云内多 DP/engine | `(edge, cloud, engine)` 定向路由、MC2/EP 域、原生 ADD/start_wave 唤醒语义 |
 | 长序列与 chunked prefill | arrival/W1/W2、部分窗口、续算、发收水位、无死锁/饿死 |
 | 多模态与 MTP | M-RoPE 控制面传输、draft/accepted token、专家尾数据、精度对齐 |
 | 异常路径 | abort、云侧抢占/重算、peer 断连、提交失败、慢云、乱序 arrival、重复通知 |
@@ -436,7 +436,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | M01 | 多边一云（2E1C、cloud_share） | 多 session、云内唯一请求 ID、按边 seqno/C2E/DOWN | WP2～WP4 |
 | M02 | 一边多云、多边多云（lwd_cluster、full mesh） | ConnectionId、连接账户、完整控制/数据通道 | WP1～WP4 |
-| M03 | 云内多 DP/engine | 保留 main 原生 DP engine、DP wave、FIRST_REQ，扩为跨云连接映射 | WP2～WP4 |
+| M03 | 云内多 DP/engine | 保留 main 原生 DP engine、DP wave、ADD/start_wave，扩为跨云连接映射 | WP2～WP4 |
 | M04 | 请求级选 cloud/engine、准入后终身绑定 | 扩展现有负载评分与 `LwdCloudDpAccount`，不恢复实例分桶调度 | WP3 |
 | M05 | CLI 多实例、full-duplex、多前端与云 1:1 pin | 复用 main topology/启动编排，补布局合成和身份交叉校验 | WP5～WP6 |
 | M06 | 每边多前端 attach、`client_index` 输出归组 | 复用 main 原生多 API server/headless/client_index；保留单 EngineCore、注册屏障、配置一致性与 listen 校验 | WP5 |

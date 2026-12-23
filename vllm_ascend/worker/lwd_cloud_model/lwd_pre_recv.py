@@ -39,6 +39,8 @@ _SIDEBAND_MAX_CHUNKS = 64
 
 class LwdRecvHintFields(NamedTuple):
     connection: ConnectionId
+    session_id: str
+    boot_id: str
     seqno: int
     num_tokens: int
     aux_rows: int
@@ -56,6 +58,8 @@ def make_recv_hint(
     aux_rows: int = 0,
     *,
     connection_id: ConnectionId,
+    session_id: str,
+    boot_id: str,
     req_ids: list[str],
     rows: list[int],
     prompt_offsets: list[int],
@@ -63,9 +67,12 @@ def make_recv_hint(
     refills: list[bool] | None = None,
     prefix_nonces: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Build one UP hint with the complete per-request chunk geometry."""
+    """Build one UP hint: the payload scramble generation pair plus the
+    complete per-request chunk geometry."""
     return {
         "connection_id": connection_id,
+        "session_id": session_id,
+        "boot_id": boot_id,
         "channel": LwdChannelType.UP,
         "seqno": int(seqno),
         "num_tokens": int(num_tokens),
@@ -94,6 +101,8 @@ def hint_fields(hint: dict[str, Any]) -> LwdRecvHintFields | None:
             return None
         fields = LwdRecvHintFields(
             connection=connection,
+            session_id=hint["session_id"],
+            boot_id=hint["boot_id"],
             seqno=int(hint["seqno"]),
             num_tokens=int(hint["num_tokens"]),
             aux_rows=int(hint["aux_rows"]),
@@ -112,6 +121,10 @@ def hint_fields(hint: dict[str, Any]) -> LwdRecvHintFields | None:
     if any(not isinstance(req_id, str) or not req_id for req_id in fields.req_ids):
         return None
     if len(set(fields.req_ids)) != len(fields.req_ids):
+        return None
+    if not isinstance(fields.session_id, str) or not isinstance(fields.boot_id, str):
+        return None
+    if not fields.session_id or not fields.boot_id:
         return None
     if fields.seqno < 0 or fields.num_tokens <= 0 or not 0 <= fields.aux_rows <= fields.num_tokens:
         return None

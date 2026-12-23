@@ -3,6 +3,7 @@
 
 import ast
 import time
+from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -22,12 +23,21 @@ def _load_class(path: Path, class_name: str, methods: set[str] | None = None) ->
     if methods is not None:
         cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in methods]
     constants = [node for node in tree.body if isinstance(node, ast.Assign)]
+    # Module-level helpers the class calls (_embeds_nbytes, _iter_encode_batches,
+    # _split_by_token_budget) must land in the namespace too.
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    module = ast.fix_missing_locations(ast.Module(body=[future, *constants, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[future, *constants, *functions, cls], type_ignores=[]))
     namespace = {
         "torch": torch,
         "time": time,
-        "lwd_logger": NS(info=lambda *args: None),
+        "groupby": groupby,
+        "lwd_logger": NS(
+            info=lambda *args: None,
+            debug=lambda *args: None,
+            warning=lambda *args: None,
+            error=lambda *args: None,
+        ),
     }
     exec(compile(module, str(path), "exec"), namespace)
     return namespace[class_name]
@@ -35,6 +45,13 @@ def _load_class(path: Path, class_name: str, methods: set[str] | None = None) ->
 
 _CACHE_CLS = _load_class(CACHE_PATH, "LwdEdgeMmCache")
 _RUNNER_CLS = _load_class(RUNNER_PATH, "LwdEdgeExecutionMixin", {"_lwd_gather_mm"})
+
+_ENCODER_TOKEN_BUDGET = 8192
+
+
+def _cache() -> object:
+    """The cache takes the scheduler's per-forward vision token budget."""
+    return _CACHE_CLS(encoder_token_budget=_ENCODER_TOKEN_BUDGET)
 
 
 def _feature(identifier: str, offset: int, length: int, data: object = None) -> object:
@@ -69,7 +86,7 @@ def _new_req(feature: object) -> object:
 
 
 def test_refill_restores_live_features_and_preserves_normal_chunks() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     original = _feature("shared", offset=3, length=4)
     cache.register("r", [original])
     encoded = torch.arange(8).reshape(4, 2)
@@ -97,7 +114,7 @@ def test_refill_restores_live_features_and_preserves_normal_chunks() -> None:
 
 
 def test_refill_removes_temporary_features_without_clearing_hash_cache() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     encoded = torch.arange(4).reshape(2, 2)
     cache._hash_embeds["shared"] = encoded
     runner = _runner(cache)
@@ -113,7 +130,7 @@ def test_refill_removes_temporary_features_without_clearing_hash_cache() -> None
 
 
 def test_refill_restores_features_when_encoding_fails() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     original = _feature("shared", 3, 4)
     cache.register("r", [original])
     encoded = torch.arange(8).reshape(4, 2)
@@ -132,7 +149,7 @@ def test_refill_restores_features_when_encoding_fails() -> None:
 
 
 def test_normal_chunk_keeps_new_registration() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     cache._hash_embeds["shared"] = torch.arange(8).reshape(4, 2)
     feature = _feature("shared", 1, 4)
     runner = _runner(cache)
@@ -143,7 +160,7 @@ def test_normal_chunk_keeps_new_registration() -> None:
 
 
 def test_prefix_covered_feature_needs_no_data_or_hash() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     cache.register("r", [_feature("covered", 0, 2)])
     mrope_positions = [b"unchanged"]
     batch = _batch(2, False, mrope_positions)
@@ -157,7 +174,7 @@ def test_prefix_covered_feature_needs_no_data_or_hash() -> None:
 
 
 def test_future_feature_keeps_position_metadata_without_data() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     feature = _feature("future", 3, 2)
     cache.register("r", [feature])
 
@@ -170,7 +187,7 @@ def test_future_feature_keeps_position_metadata_without_data() -> None:
 
 
 def test_intersecting_feature_without_data_fails_on_cold_cache() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     cache.register("r", [_feature("missing", 1, 2)])
 
     with pytest.raises(RuntimeError, match="mm feature data missing"):
@@ -178,7 +195,7 @@ def test_intersecting_feature_without_data_fails_on_cold_cache() -> None:
 
 
 def test_feature_spanning_chunks_preserves_slices_and_hash_sharing() -> None:
-    cache = _CACHE_CLS()
+    cache = _cache()
     feature = _feature("shared", 1, 4)
     cache.register("r", [feature])
     encoded = torch.arange(8).reshape(4, 2)

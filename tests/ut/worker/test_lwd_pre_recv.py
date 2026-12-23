@@ -54,6 +54,8 @@ def valid_hint() -> dict:
         4,
         1,
         connection_id=lwd_types.ConnectionId(0, 0, 0),
+        session_id="edge-session",
+        boot_id="cloud-boot",
         req_ids=["a", "b"],
         rows=[2, 2],
         prompt_offsets=[1, 0],
@@ -65,6 +67,8 @@ def test_make_hint_preserves_complete_row_tables() -> None:
     hint = valid_hint()
     assert hint == {
         "connection_id": lwd_types.ConnectionId(0, 0, 0),
+        "session_id": "edge-session",
+        "boot_id": "cloud-boot",
         "channel": lwd_types.LwdChannelType.UP,
         "seqno": 3,
         "num_tokens": 4,
@@ -78,6 +82,8 @@ def test_make_hint_preserves_complete_row_tables() -> None:
     }
     assert pre_recv.hint_fields(hint) == pre_recv.LwdRecvHintFields(
         lwd_types.ConnectionId(0, 0, 0),
+        "edge-session",
+        "cloud-boot",
         3,
         4,
         1,
@@ -88,6 +94,17 @@ def test_make_hint_preserves_complete_row_tables() -> None:
         [False, False],
         [0, 0],
     )
+
+
+def test_generation_pair_is_required_and_must_be_non_empty() -> None:
+    hint = valid_hint()
+    for field in ("session_id", "boot_id"):
+        del hint[field]
+        assert pre_recv.hint_fields(hint) is None
+        hint[field] = ""
+        assert pre_recv.hint_fields(hint) is None
+        hint[field] = 7
+        assert pre_recv.hint_fields(hint) is None
 
 
 def test_prefix_nonces_are_a_parallel_table_with_zero_defaults() -> None:
@@ -123,6 +140,8 @@ def test_sideband_slot_is_four_kib() -> None:
     "field",
     [
         "connection_id",
+        "session_id",
+        "boot_id",
         "seqno",
         "num_tokens",
         "aux_rows",
