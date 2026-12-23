@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config.lwd.topology import lwd_conn_fanout
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
@@ -120,7 +121,9 @@ class LwdCloudWorker(LwdWorkerBase):
         self._lwd_connections = tuple(
             connection.connection_id
             for connection in lwd_config.connections
-            if connection.connection_id.dp_idx == self._lwd_dp_idx
+            # fan-out test mode: a slice dp_idx is dp*N + i; this engine
+            # owns every fan-out slice of its physical dp
+            if connection.connection_id.dp_idx // lwd_conn_fanout() == self._lwd_dp_idx
         )
         if not self._lwd_connections and not lwd_config.topology.dynamic_membership:
             raise RuntimeError(

@@ -813,13 +813,22 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         connections = getattr(worker, "_lwd_connections", ())
 
         def request_connection(req_id: str) -> ConnectionId:
+            # fan-out test mode: the stager's arrival ledger knows the TRUE
+            # connection each request's UP data arrived on (several
+            # connections share one edge, so edge_id is not unique)
+            stager = getattr(worker, "_lwd_stager", None)
+            routed = (
+                stager._req_connections.get(req_id) if stager is not None else None
+            )
+            if routed is not None:
+                return routed
             # Canonical cloud request IDs carry their source edge. A native
             # mixed batch can contain several edges, so defaulting to edge 0
             # would select the wrong UP/DOWN FIFO for the other requests.
             edge_id, _ = parse_edge_id(req_id)
             candidates = [c for c in connections if c.edge_id == edge_id]
             if len(candidates) != 1:
-                raise RuntimeError(f"[Lwd][cloud-runner] req={req_id} has no unique local connection")
+                raise RuntimeError(f"[LWD][cloud-runner] req={req_id} has no unique local connection")
             return candidates[0]
 
         grouped: dict[ConnectionId, list[LwdPromptWindow]] = {}
@@ -862,13 +871,18 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
 
         Prefers the stamp recorded at harvest time. A fully prefix-cached
         request never enters a prompt window and is therefore never stamped;
-        resolve it from its canonical edge identity instead of falling back
-        to an arbitrary connection, which would send the hidden packet to
-        the wrong edge (or drop it) in a multi-edge batch.
+        the stager's arrival ledger is the next authority (fan-out test
+        mode: several connections share one edge), and only a request that
+        arrived neither way resolves from its canonical edge identity --
+        which would be ambiguous in a fan-out deployment.
         """
         stamped = getattr(self, "_lwd_request_connections", {}).get(req_id)
         if stamped is not None:
             return stamped
+        stager = getattr(self.worker, "_lwd_stager", None) if self.worker is not None else None
+        routed = stager._req_connections.get(req_id) if stager is not None else None
+        if routed is not None:
+            return routed
         connections = getattr(self.worker, "_lwd_connections", ()) if self.worker is not None else ()
         edge_id, _ = parse_edge_id(req_id)
         candidates = [c for c in connections if c.edge_id == edge_id]
