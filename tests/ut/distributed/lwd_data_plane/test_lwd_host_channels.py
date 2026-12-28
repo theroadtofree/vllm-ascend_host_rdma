@@ -129,7 +129,7 @@ def _cloud_share_topology(*, sidecar: bool = False) -> LwdTopology:
                 "data_plane_comm": "host",
                 "data_plane_host": {"deployment": "sidecar"} if sidecar else None,
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [
                 {
                     "id": 0,
@@ -201,7 +201,7 @@ def _host_config(role: str, *, deployment: str = "in_process") -> LwdConfig:
                     "deployment": deployment,
                 },
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [_instance(identity, "10.0.0", cloud=False) for identity in range(edges)],
             "clouds": [_instance(identity, "10.1.0", cloud=True) for identity in range(clouds)],
             "instance_links": [{"edge": edge, "cloud": cloud} for edge in range(edges) for cloud in range(clouds)],
@@ -235,7 +235,7 @@ def _single_instance_config(role: str, *, dp_count: int = 2) -> LwdConfig:
                 "data_plane_comm": "host",
                 "data_plane_host": {"down_buffer_size": 32},
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [instance(0, "10.0.0", cloud=False)],
             "clouds": [instance(0, "10.1.0", cloud=True)],
             "instance_links": [{"edge": 0, "cloud": 0}],
@@ -302,7 +302,7 @@ def _edge_share_topology() -> LwdTopology:
                 "clouds_num": 2,
                 "data_plane_comm": "host",
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [
                 {"id": 0, "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}]},
                 {"id": 1, "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}]},
