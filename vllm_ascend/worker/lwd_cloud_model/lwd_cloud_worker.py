@@ -497,6 +497,9 @@ class LwdCloudWorker(LwdWorkerBase):
                     mq.shutdown()
         with self._early_recv_lock:
             self._lwd_owner_epochs.pop(connection_id, None)
+            for key in tuple(self._early_recv_discarded):
+                if key[0] == connection_id:
+                    self._early_recv_discarded.pop(key, None)
             for key in tuple(self._lwd_op_owner_epochs):
                 if key[0] == connection_id:
                     self._lwd_op_owner_epochs.pop(key, None)
@@ -746,6 +749,8 @@ class LwdCloudWorker(LwdWorkerBase):
             with self._early_recv_lock:
                 self._early_recv_retiring.pop(key, None)
                 self._early_recv_retire_seqnos.discard(key)
+                if seqno <= self._early_recv_last_delivered.get(connection, -1):
+                    self._early_recv_discarded.pop(key, None)
 
     def _lwd_route_early_recv_error(
         self,
