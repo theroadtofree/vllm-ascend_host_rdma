@@ -60,7 +60,6 @@ def _cloud_config(tmp_path: Path, layer_type: str) -> VllmConfig:
                     "clouds_num": 1,
                 },
                 "feature_ctrl": {
-                    "enable_early_recv": False,
                     "scramble": {
                         "enable": False,
                         "device_id": None,
