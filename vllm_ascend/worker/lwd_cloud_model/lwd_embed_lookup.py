@@ -185,6 +185,38 @@ class LwdEmbedLookup:
         bits = rows.view(self._int_view).to(torch.int64).bitwise_and(self._element_mask)
         return (bits * self._weights).sum(dim=1)
 
+    def lookup_with_digests(self, embeds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``lookup`` plus the digest of every queried row.
+
+        The digest identifies the received row's bits without exposing any id
+        the cloud may not hold: pairing it with the digest the edge's own
+        table produces for the token id of the same position settles whether a
+        missed row arrived corrupted or matches no table row at all.
+
+        Args:
+            embeds: ``[rows, hidden]`` on the table's device, in its dtype.
+
+        Returns:
+            ``(ids, digests)``, int64 ``[rows]`` each on the table's device.
+
+        Raises:
+            ValueError: The rows are of another width or dtype than the table;
+                converting them would change the bits an exact match needs.
+        """
+        if embeds.shape[1] != self._hidden_size:
+            raise ValueError(f"[LWD] embedding rows of width {embeds.shape[1]} != table width {self._hidden_size}")
+        if embeds.dtype != self._weight.dtype:
+            raise ValueError(
+                f"[LWD] embedding rows of dtype {embeds.dtype} != table dtype {self._weight.dtype}; "
+                "an exact match reads the bits, which a conversion would change"
+            )
+        digests = self._row_digests(embeds)
+        # One pass over the index: the candidates of every row at once, then
+        # the first (lowest-id) hit per row.
+        matches = self._device_digests.unsqueeze(0) == digests.unsqueeze(1)
+        ids = self._device_ids[matches.to(torch.uint8).argmax(dim=1)]
+        return ids.masked_fill_(~matches.any(dim=1), LWD_NO_EMBED_ROW), digests
+
     def lookup(self, embeds: torch.Tensor) -> torch.Tensor:
         """Ids of ``embeds``, ``LWD_NO_EMBED_ROW`` where no table row matches.
 
@@ -205,16 +237,4 @@ class LwdEmbedLookup:
             ValueError: The rows are of another width or dtype than the table;
                 converting them would change the bits an exact match needs.
         """
-        if embeds.shape[1] != self._hidden_size:
-            raise ValueError(f"[LWD] embedding rows of width {embeds.shape[1]} != table width {self._hidden_size}")
-        if embeds.dtype != self._weight.dtype:
-            raise ValueError(
-                f"[LWD] embedding rows of dtype {embeds.dtype} != table dtype {self._weight.dtype}; "
-                "an exact match reads the bits, which a conversion would change"
-            )
-        digests = self._row_digests(embeds)
-        # One pass over the index: the candidates of every row at once, then
-        # the first (lowest-id) hit per row.
-        matches = self._device_digests.unsqueeze(0) == digests.unsqueeze(1)
-        ids = self._device_ids[matches.to(torch.uint8).argmax(dim=1)]
-        return ids.masked_fill_(~matches.any(dim=1), LWD_NO_EMBED_ROW)
+        return self.lookup_with_digests(embeds)[0]

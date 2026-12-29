@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.lwd.cloud_input import (
 )
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
+from vllm_ascend.worker.lwd_cloud_model import lwd_engram_inputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LWD_NO_EMBED_ROW, LwdEmbedLookup
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramBatchView, LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
@@ -75,7 +76,108 @@ def test_embed_lookup_answers_on_the_device_and_reports_misses() -> None:
     assert lookup.lookup(lookup.filler_row.unsqueeze(0)).tolist() == [0]
 
 
-def test_engram_tail_row_outside_the_table_leaves_an_empty_cell() -> None:
+def test_engram_tail_row_outside_the_table_leaves_an_empty_cell(monkeypatch) -> None:
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    dims = LwdEngramDims(
+        num_layers=1,
+        num_hash_cols=1,
+        max_ngram_size=3,
+        image_token_id=10,
+        image_pad_token_id=11,
+    )
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=2)
+    inputs = LwdEngramInputs(
+        dims,
+        torch.device("cpu"),
+        lookup,
+        max_num_tokens=2,
+        max_num_reqs=2,
+        num_spec_tokens=0,
+    )
+    errors: list[tuple] = []
+    monkeypatch.setattr(lwd_engram_inputs, "lwd_logger", SimpleNamespace(error=lambda *args: errors.append(args)))
+
+    # A row the cloud's table does not hold: the edge and the cloud disagree.
+    foreign = torch.tensor([[4.0, 5.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    foreign_digest = int(lookup._row_digests(foreign[0].unsqueeze(0)).item())
+    inputs.add_prompt_chunk("foreign", start=0, prompt_len=2, spans=[], embeds=foreign)
+
+    assert inputs._records["foreign"].tail_cells.tolist() == [1, LWD_NO_EMBED_ROW]
+    # Nothing is logged yet: the report is consumed on a later fill, when its
+    # readback has landed.
+    assert not errors
+    (report,) = inputs._tail_miss_reports
+    assert (report.req_id, report.prompt_len, report.filled_positions) == ("foreign", 2, [1, 0])
+    assert report.readback.tolist() == [LWD_NO_EMBED_ROW, 1]
+    # The digest of the missed row names the bits it arrived with, for pairing
+    # with the edge's tail trace.
+    assert report.digests.tolist() == [foreign_digest, int(lookup._row_digests(weight[1].unsqueeze(0)).item())]
+
+    # The next fill reports the previous one: its readback has already landed,
+    # so reporting it costs that step nothing. Only the missed row is named.
+    inputs.add_prompt_chunk("local", start=0, prompt_len=2, spans=[], embeds=weight)
+
+    assert inputs._records["local"].tail_cells.tolist() == [1, 0]
+    assert len(errors) == 1
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
+    assert (req_id, misses, rows, missing_positions, prompt_len) == ("foreign", 1, 2, [1], 2)
+    assert missing_digests == [f"{foreign_digest & lwd_engram_inputs._LWD_DIGEST_UNSET_SIGN:#018x}"]
+
+
+def test_engram_miss_report_counts_only_the_rows_its_fill_wrote(monkeypatch) -> None:
+    """Regression: a fill counted the misses of the whole lookback window
+    against its own row count, so a tail split over two chunks whose rows all
+    miss logged "3 of 2" - the first fill's rows counted again by the second
+    fill's report. Each fill now reports exactly the rows it wrote."""
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]], dtype=torch.bfloat16)
+    dims = LwdEngramDims(
+        num_layers=1,
+        num_hash_cols=1,
+        max_ngram_size=4,
+        image_token_id=10,
+        image_pad_token_id=11,
+    )
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=4)
+    inputs = LwdEngramInputs(
+        dims,
+        torch.device("cpu"),
+        lookup,
+        max_num_tokens=4,
+        max_num_reqs=1,
+        num_spec_tokens=0,
+    )
+    errors: list[tuple] = []
+    monkeypatch.setattr(lwd_engram_inputs, "lwd_logger", SimpleNamespace(error=lambda *args: errors.append(args)))
+    raw_digest = int(lookup._row_digests(weight.new_tensor([[9.0, 9.0]])).item())
+    foreign_digest = f"{raw_digest & lwd_engram_inputs._LWD_DIGEST_UNSET_SIGN:#018x}"
+
+    # Every row misses the table, and the tail spans two chunks: the first
+    # fills position 0, the second positions 2 and 1.
+    foreign = torch.tensor([[9.0, 9.0], [9.0, 9.0], [9.0, 9.0]], dtype=torch.bfloat16)
+    inputs.add_prompt_chunk("req", start=0, prompt_len=3, spans=[], embeds=foreign[:1])
+    assert not errors
+
+    inputs.add_prompt_chunk("req", start=1, prompt_len=3, spans=[], embeds=foreign[1:])
+
+    # The first fill's report: exactly its one row, not the whole window.
+    assert len(errors) == 1
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
+    assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 1, 1, [0], 3)
+
+    # The second fill's report: exactly its two rows, not them plus the first
+    # fill's rows again. The released record reports its pending report
+    # instead of dropping it.
+    inputs.release("req")
+    assert len(errors) == 2
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[1]
+    assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 2, 2, [2, 1], 3)
+    assert missing_digests == [foreign_digest, foreign_digest]
+
+
+def test_engram_miss_report_is_not_dropped_when_no_fill_follows(monkeypatch) -> None:
+    """Regression: the pending report sat in a single slot that only the next
+    fill consumed, so a request whose last fill missed never reported. The
+    record's release reports it instead."""
     weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
     dims = LwdEngramDims(
         num_layers=1,
@@ -89,25 +191,26 @@ def test_engram_tail_row_outside_the_table_leaves_an_empty_cell() -> None:
         torch.device("cpu"),
         LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
         max_num_tokens=2,
-        max_num_reqs=2,
+        max_num_reqs=1,
         num_spec_tokens=0,
     )
+    errors: list[tuple] = []
+    monkeypatch.setattr(lwd_engram_inputs, "lwd_logger", SimpleNamespace(error=lambda *args: errors.append(args)))
 
-    # A row the cloud's table does not hold: the edge and the cloud disagree.
-    foreign = torch.tensor([[4.0, 5.0], [2.0, 3.0]], dtype=torch.bfloat16)
-    inputs.add_prompt_chunk("foreign", start=0, prompt_len=2, spans=[], embeds=foreign)
+    inputs.add_prompt_chunk(
+        "req",
+        start=0,
+        prompt_len=2,
+        spans=[],
+        embeds=torch.tensor([[9.0, 9.0], [2.0, 3.0]], dtype=torch.bfloat16),
+    )
+    assert not errors
 
-    assert inputs._records["foreign"].tail_cells.tolist() == [1, LWD_NO_EMBED_ROW]
-    readback, req_id, prompt_len, rows = inputs._tail_miss_report
-    assert (req_id, prompt_len, rows) == ("foreign", 2, 2)
-    assert readback[0].item() == 1
+    inputs.release("req")
 
-    # The next fill reports the previous one: its readback is already on the
-    # host, so reporting it costs that step nothing.
-    inputs.add_prompt_chunk("local", start=0, prompt_len=2, spans=[], embeds=weight)
-
-    assert inputs._records["local"].tail_cells.tolist() == [1, 0]
-    assert inputs._tail_miss_report[1] == "local"
+    assert len(errors) == 1
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
+    assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 1, 2, [1], 2)
 
 
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:

@@ -31,6 +31,7 @@ batch rows the prompt window is planned in, and are gathered from there.
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
@@ -60,6 +61,8 @@ _LWD_NO_WINDOW_CELL = -1
 """Window cell that is not a prompt cell, as in the native lookback window."""
 _LWD_SPAN_FIELDS = 3
 """An image placeholder span is (start, length, token_id)."""
+_LWD_DIGEST_UNSET_SIGN = (1 << 64) - 1
+"""Mask reading an int64 row digest as the unsigned pattern the log prints."""
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,30 @@ class _LwdEngramRecord:
     @property
     def tail_complete(self) -> bool:
         return bool(self.tail_filled.all())
+
+
+@dataclass
+class _LwdTailMissReport:
+    """Pending tail-miss report of one fill, read back on a later fill.
+
+    ``readback`` and ``digests`` hold the looked-up id and the digest of every
+    row the fill wrote, in the fill's ``filled_positions`` order, so the report
+    counts only the rows its fill wrote and names the positions that missed.
+    The digest identifies the received row's bits, which the edge's tail trace
+    pairs with the digest of the token id its own table produces for the same
+    position: equal means the row arrived intact and matches no table row,
+    different means it was corrupted on the way. ``landed`` records the
+    readback copies on the device and is queried, never waited on, before the
+    host reads them; a fill later it has landed and reading costs nothing.
+    ``None`` on a CPU device, where the copies are synchronous.
+    """
+
+    readback: torch.Tensor
+    digests: torch.Tensor
+    landed: torch.npu.Event | None
+    req_id: str
+    prompt_len: int
+    filled_positions: list[int]
 
 
 def lwd_embed_lookup(model: nn.Module) -> LwdEmbedLookup:
@@ -228,13 +255,15 @@ class LwdEngramInputs:
             (max_num_reqs, dims.lookback_depth), _LWD_NO_WINDOW_CELL, dtype=torch.int64, device=device
         )
         self._free_slots = list(range(max_num_reqs - 1, -1, -1))
-        # Misses of the last fill, counted on the device and read back one fill
-        # later: a readback on the step that produced it would wait for the host
-        # to catch up with the device, which is the cost this path avoids. The
-        # readback is a device-to-host copy, so it needs page-locked storage to
-        # be asynchronous (trivially pinned on a CPU).
+        # Misses of the pending fills, counted per filled row on the device and
+        # read back on a later fill: a readback on the step that produced it
+        # would wait for the host to catch up with the device, which is the
+        # cost this path avoids. The readbacks are device-to-host copies, so
+        # they need page-locked storage to be asynchronous (trivially pinned on
+        # a CPU). One report per fill, in FIFO order, so a later fill can
+        # neither drop nor re-count an earlier one's rows.
         self._tail_miss_pinned = device.type != "cpu"
-        self._tail_miss_report: tuple[torch.Tensor, str, int, int] | None = None
+        self._tail_miss_reports: deque[_LwdTailMissReport] = deque()
         self.row_codes_capacity = max_num_tokens
         self.window_capacity = 2 * max_num_reqs
         self._step_injected: set[str] = set()
@@ -336,10 +365,11 @@ class LwdEngramInputs:
         The lookup and the write into the cells are both device work, issued in
         order on the step's stream, so nothing here waits for the device: the
         cells are final once this returns, as far as the window that reads them
-        on the same stream is concerned. A tail row that matches no table row is
-        counted, and reported at the next fill, where its readback needs no
-        sync; the cell it leaves behind is an empty window cell, so one bad
-        Engram lookup does not take down the service.
+        on the same stream is concerned. Every row this fill wrote is counted
+        on the device and reported, with its prompt position, at a later fill,
+        where its readback needs no sync; the cell a missed row leaves behind
+        is an empty window cell, so one bad Engram lookup does not take down
+        the service.
         """
         self._report_tail_misses()
         depth = self.dims.lookback_depth
@@ -351,41 +381,71 @@ class LwdEngramInputs:
             # Every slot holds a table row, so a slot this chunk does not carry
             # still resolves and cannot be counted as a missing row.
             record.tail_embeds = self._embed_lookup.filler_row.repeat(depth, 1)
-        for slot, offset in zip(np.flatnonzero(mine).tolist(), (positions[mine] - start).tolist()):
+        filled_slots = np.flatnonzero(mine).tolist()
+        for slot, offset in zip(filled_slots, (positions[mine] - start).tolist()):
             record.tail_embeds[slot].copy_(embeds[offset])
-        ids = self._embed_lookup.lookup(record.tail_embeds)
-        for slot in np.flatnonzero(mine).tolist():
+        ids, digests = self._embed_lookup.lookup_with_digests(record.tail_embeds)
+        # Report the rows this fill wrote, not the window's state: the window
+        # also holds the rows of earlier fills, whose outcome was already
+        # reported and whose miss would otherwise be counted again by every
+        # later fill of the same tail. The ids and the digests travel as scalar
+        # device-to-pinned copies, one per filled row: an index tensor would be
+        # a synchronous H2D, and a whole-window comparison would read the
+        # window, not this fill's rows.
+        readback = torch.empty(len(filled_slots), dtype=torch.int64, pin_memory=self._tail_miss_pinned)
+        digest_readback = torch.empty(len(filled_slots), dtype=torch.int64, pin_memory=self._tail_miss_pinned)
+        landed: torch.npu.Event | None = None
+        if self._tail_miss_pinned:
+            landed = torch.npu.Event()
+        for index, slot in enumerate(filled_slots):
             record.tail_cells[slot] = ids[slot]
+            readback[index].copy_(ids[slot], non_blocking=True)
+            digest_readback[index].copy_(digests[slot], non_blocking=True)
+        if landed is not None:
+            landed.record()
         record.tail_filled[mine] = True
-        readback = torch.empty(1, dtype=torch.int64, pin_memory=self._tail_miss_pinned)
-        readback.copy_((ids == LWD_NO_EMBED_ROW).sum(), non_blocking=True)
-        self._tail_miss_report = (readback, req_id, prompt_len, int(mine.sum()))
+        self._tail_miss_reports.append(
+            _LwdTailMissReport(readback, digest_readback, landed, req_id, prompt_len, positions[mine].tolist())
+        )
 
     def _report_tail_misses(self) -> None:
-        """Log the misses of the previous fill, from its own readback.
+        """Log the misses of the pending fills, from their own readbacks.
 
         Reading a count back on the fill that produced it would sync the host
         with the device; one fill later the copy has landed and reading it
-        costs nothing.
+        costs nothing. The pending reports are drained in FIFO order, each
+        counting exactly the rows its fill wrote, so a later fill can neither
+        drop an earlier one's report nor re-count its rows. Every missed row
+        is named by position and by the digest of the bits it arrived with,
+        for pairing with the edge's tail trace. A report whose readback has
+        not landed yet keeps its place and is retried on the next drain; the
+        event is queried, never waited on, so no drain syncs.
         """
-        report = self._tail_miss_report
-        if report is None:
-            return
-        self._tail_miss_report = None
-        readback, req_id, prompt_len, rows = report
-        misses = int(readback[0])
-        if not misses:
-            return
-        lwd_logger.error(
-            "[LWD] Engram tail of %s holds %d of %d row(s) matching no row of the cloud's embedding table: "
-            "the edge and the cloud serve different weights, or the rows arrived corrupted "
-            "(missing_rows=%d prompt_len=%d); those cells are left empty",
-            req_id,
-            misses,
-            rows,
-            misses,
-            prompt_len,
-        )
+        while self._tail_miss_reports:
+            report = self._tail_miss_reports[0]
+            if report.landed is not None and not report.landed.query():
+                return
+            self._tail_miss_reports.popleft()
+            ids = report.readback.tolist()
+            digests = report.digests.tolist()
+            missing = [
+                (position, digest)
+                for position, id_, digest in zip(report.filled_positions, ids, digests)
+                if id_ == LWD_NO_EMBED_ROW
+            ]
+            if not missing:
+                continue
+            lwd_logger.error(
+                "[LWD] Engram tail of %s holds %d of %d row(s) matching no row of the cloud's embedding table: "
+                "the edge and the cloud serve different weights, or the rows arrived corrupted "
+                "(missing_positions=%s digests=%s prompt_len=%d); those cells are left empty",
+                report.req_id,
+                len(missing),
+                len(report.filled_positions),
+                [position for position, _ in missing],
+                [f"{digest & _LWD_DIGEST_UNSET_SIGN:#018x}" for _, digest in missing],
+                report.prompt_len,
+            )
 
     def _image_spans(self, req_id: str, prompt_len: int, spans: list[int]) -> np.ndarray:
         """Validated int64 ``[num_spans, 3]`` of ``(start, length, token_id)``.
@@ -630,6 +690,11 @@ class LwdEngramInputs:
 
     def release(self, req_id: str) -> None:
         """Drop one record and hand its cell slot back to the next request."""
+        # The released request's last fill may be the newest pending report,
+        # and no later fill may run to report it; drain here, or its tail
+        # misses would never be logged. A readback that has not landed yet
+        # keeps its place for the next drain.
+        self._report_tail_misses()
         record = self._records.pop(req_id, None)
         if record is not None:
             self._free_slots.append(record.slot)
