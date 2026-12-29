@@ -350,6 +350,18 @@ class LwdCloudWorker(LwdWorkerBase):
             if connection in getattr(self, "_lwd_early_recv_connections", ()):
                 self._early_recv_drop_locked(connection)
             self._early_recv_reset_failure_locked(connection)
+        # The epoch change restarts the DOWN seqno stream at zero while the
+        # plane's FIFOs keep the previous generation's watermark and skip
+        # ledger: every fresh submit then lands below the watermark and is
+        # dropped as skipped/duplicate ("seqno N was skipped on lwd_down")
+        # -- observed as every post-recovery request dying on its DOWN
+        # output. Re-base the FIFOs and lift any stale failure isolation at
+        # the generation boundary; the transport session-change hook does
+        # not align with it, and the registration-path reset never fires on
+        # a same-session re-prepare. Executed in-flight ops are untouched
+        # (reset_peer_baseline only fails HELD futures); their late
+        # arrival is discarded by the epoch machinery on the peer.
+        lwd_get_data_plane().reset_connection(connection)
         # Deliberately propagate failures through collective_rpc: the engine
         # must refuse admission when its completion watermark was not reset.
         reset_irecv_watermark(connection)
@@ -465,11 +477,22 @@ class LwdCloudWorker(LwdWorkerBase):
         if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
             return None
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
-        if result is True and connection_id not in self._lwd_early_recv_connections:
-            self._lwd_early_recv_connections = (
-                *self._lwd_early_recv_connections,
-                connection_id,
-            )
+        if result is True:
+            # Mirror the edge worker's build (lwd_edge_worker): the remove
+            # path armed the plane's failure isolation ("dynamic connection
+            # was replaced") so mid-removal submits fail fast, and a
+            # successful (re)build is the new session. Without this lift
+            # every later UP recv / DOWN send submit raises "connection has
+            # failed" forever: the other lifter only fires on a fresh
+            # session registration, which a same-session re-prepare never
+            # produces. The re-base also clears any stale FIFO watermark
+            # left from the removed generation.
+            lwd_get_data_plane().reset_connection(connection_id)
+            if connection_id not in self._lwd_early_recv_connections:
+                self._lwd_early_recv_connections = (
+                    *self._lwd_early_recv_connections,
+                    connection_id,
+                )
         return result
 
     def lwd_wait_runtime_connection(self, connection_id: ConnectionId, timeout_s: float) -> bool | None:
