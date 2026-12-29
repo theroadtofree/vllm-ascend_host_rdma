@@ -63,6 +63,22 @@ if TYPE_CHECKING:
 _LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S = 0.0005
 _LWD_EARLY_RECV_ERROR_SLEEP_S = 0.01
 _LWD_EARLY_RECV_LOOP_SLEEP_S = 0.002
+
+
+def _exc_repr_chain(exc: BaseException) -> str:
+    """repr(exc) plus its cause chain (bounded): the transfer future wraps the
+    transport-level error ("lwd-comm op failed on ... from <cause>"), and the
+    wrapper alone says nothing about WHERE the op died -- the chain does."""
+    parts = [repr(exc)]
+    cause = exc.__cause__
+    for _ in range(3):
+        if cause is None:
+            break
+        parts.append(f" <- {cause!r}")
+        cause = cause.__cause__
+    return "".join(parts)
+
+
 _LWD_EARLY_RECV_MAX_INFLIGHT = 2
 _LWD_EARLY_RECV_MAX_PENDING_HINTS = 256
 _LWD_EARLY_RECV_MAX_PENDING_REPORTS = 1024
@@ -848,7 +864,7 @@ class LwdCloudWorker(LwdWorkerBase):
         if done_mq is None:
             return
         try:
-            done_mq.enqueue((connection, "link_error", seqno, epoch, repr(exc)))
+            done_mq.enqueue((connection, "link_error", seqno, epoch, _exc_repr_chain(exc)))
         except Exception:
             lwd_logger.exception("[LWD][pre-recv] failed to report link error connection=%s", connection)
 
@@ -886,7 +902,7 @@ class LwdCloudWorker(LwdWorkerBase):
             LwdChannelType.UP.value,
             seqno,
             epoch,
-            repr(exc),
+            _exc_repr_chain(exc),
         )
         if self._lwd_queue_reports([(connection, seqno, report)]) is None:
             return
@@ -895,11 +911,11 @@ class LwdCloudWorker(LwdWorkerBase):
         except Exception:
             lwd_logger.exception("[LWD][pre-recv] failed to tombstone seqno connection=%s", connection)
         lwd_logger.error(
-            "[LWD][pre-recv] contained UP op error connection=%s seqno=%d epoch=%d: %r",
+            "[LWD][pre-recv] contained UP op error connection=%s seqno=%d epoch=%d: %s",
             connection,
             seqno,
             epoch,
-            exc,
+            _exc_repr_chain(exc),
         )
         self._early_recv_drain_retiring()
 
@@ -927,16 +943,16 @@ class LwdCloudWorker(LwdWorkerBase):
             LwdChannelType.DOWN.value,
             seqno,
             epoch,
-            repr(exc),
+            _exc_repr_chain(exc),
         )
         if self._lwd_queue_reports([(connection, seqno, report)]) is None:
             return
         lwd_logger.error(
-            "[LWD][pre-recv] contained DOWN op error connection=%s seqno=%d epoch=%d: %r",
+            "[LWD][pre-recv] contained DOWN op error connection=%s seqno=%d epoch=%d: %s",
             connection,
             seqno,
             epoch,
-            exc,
+            _exc_repr_chain(exc),
         )
 
     def _lwd_fail_connection_state(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
@@ -975,7 +991,7 @@ class LwdCloudWorker(LwdWorkerBase):
                     continue
                 queued = len(self._early_recv_report_pending) + len(self._early_recv_report_flushing)
                 if queued < _LWD_EARLY_RECV_MAX_PENDING_REPORTS:
-                    self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, repr(exc))))
+                    self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, _exc_repr_chain(exc))))
                     self._early_recv_terminal_reported.add(connection)
                     continue
                 victim = self._early_recv_overflow_victim_locked(connection)
